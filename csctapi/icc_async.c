@@ -1197,6 +1197,14 @@ static int32_t InitCard(struct s_reader *reader, ATR *atr, unsigned char FI, uin
 
 		rdr_log_dbg(reader, D_ATR, "Protocol: T=%i, WWT=%u, Clockrate=%u", reader->protocol_type, WWT, F * 10000);
 		reader->read_timeout = WWT; // Work waiting time used in T0 (max time to signal unresponsive card!)
+		if(atr->hbn >= 4 && !memcmp(atr->hb, "NTIC", 4))
+		{
+			// Tongfang NTIC2/NTIC3 cards can take well over the default
+			// WWT for commkey/ECM processing, especially on Phoenix
+			// (universal) readers without hardware wait extension.
+			reader->read_timeout = WWT * 4;
+			rdr_log(reader, "Tongfang NTIC card: T0 read timeout extended to %u ETU", reader->read_timeout);
+		}
 		reader->char_delay = GT + EGT; // Character delay is used on T0
 		rdr_log_dbg(reader, D_ATR, "Setting timings: timeout=%u ETU, block_delay=%u ETU, char_delay=%u ETU", reader->read_timeout, reader->block_delay, reader->char_delay);
 		break;

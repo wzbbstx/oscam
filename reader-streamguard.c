@@ -34,7 +34,9 @@ static void  decrypt_cw_ex(uint32_t tag, int32_t a, int32_t b, int32_t c, uint8_
 	uint8_t md5tmp[20];
 	uint8_t deskey1[8], deskey2[8];
 
-	if (tag != 0x120 && tag != 0x100 && tag != 0x10A && tag != 0x101 && tag != 0x47 && tag != 0x92 && tag != 0xDE \
+	// issue #51: tag=0x00 (Streamguard 3.0) uses the default keybuf below.
+	// Known tags select key1..key5; 0x120/0x10A keep default keybuf too.
+	if (tag != 0x00 && tag != 0x120 && tag != 0x100 && tag != 0x10A && tag != 0x101 && tag != 0x47 && tag != 0x92 && tag != 0xDE \
 	    && tag != 0x116 && tag != 0x1D6 && tag != 0xCD && tag != 0x3D && tag != 0x1D3 && tag != 0x16E && tag != 0x07)
 		return;
 
@@ -82,12 +84,12 @@ static void  decrypt_cw_ex(uint32_t tag, int32_t a, int32_t b, int32_t c, uint8_
 
 static int32_t streamguard_read_data(struct s_reader *reader, uint8_t size, uint8_t *cta_res, uint16_t *status)
 {
-	static uint8_t read_data_cmd[]={0x00,0xc0,0x00,0x00,0xff};
+	uint8_t read_data_cmd[]={0x00,0xc0,0x00,0x00,0xff}; // issue #39: was static/shared
 	uint16_t cta_lr;
 
 	read_data_cmd[4] = size;
 	write_cmd(read_data_cmd, NULL);
-
+	if(cta_lr < 2) { *status = 0; return -1; }
 	*status = (cta_res[cta_lr - 2] << 8) | cta_res[cta_lr - 1];
 
 	return(cta_lr - 2);
@@ -283,9 +285,11 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 			memcpy(pairing_cmd + 21, boxID,4);
 		}
 
+		if(!reader->boxid)
+			rdr_log(reader, "StreamGuard: no boxid set (optional for unpaired cards; paired cards need boxid from original STB)");
 		write_cmd(pairing_cmd, pairing_cmd + 5);
 		if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
-			rdr_log(reader, "error: init pairing failed.");
+			rdr_log(reader, "error: init pairing failed.%s", reader->boxid ? "" : " Card may be paired: set boxid = <8 hex from original STB> in oscam.server");
 			return ERROR;
 		}
 		data_len = streamguard_read_data(reader,cta_res[cta_lr - 1], data, &status);
@@ -298,7 +302,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 			memcpy(confirm_pairing_cmd + 5, boxID, 4);
 			write_cmd(confirm_pairing_cmd, confirm_pairing_cmd + 5);
 			if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
-				rdr_log(reader, "error: init confirm_pairing_cmd failed.");
+				rdr_log(reader, "error: init confirm_pairing_cmd failed - check boxid value.");
 				return ERROR;
 			}
 			data_len = streamguard_read_data(reader,cta_res[cta_lr - 1], data, &status);
@@ -432,8 +436,8 @@ static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 	}
 
 	rdr_log(reader, "do_ecm: tag=%x", tag);
-	if (tag != 0x120 && tag != 0x100 && tag != 0x10A && tag != 0x101 && tag != 0x47 && tag != 0x92 && tag != 0xDE \
-	    && tag != 0x116 && tag != 0x1D6 && tag != 0xCD && tag != 0x3D && tag != 0x1D3 && tag != 0x16E && tag != 0x07) {
+	if (tag == 0x00 || tag == 0x120 || tag == 0x100 || tag == 0x10A || tag == 0x101 || tag == 0x47 || tag == 0x92 || tag == 0xDE \
+	    || tag == 0x116 || tag == 0x1D6 || tag == 0xCD || tag == 0x3D || tag == 0x1D3 || tag == 0x16E || tag == 0x07) {
 		int32_t a=b2i(2, data);
 		int32_t b=b2i(2, data + i + 2);
 		decrypt_cw_ex(tag, a, b, tag, ea->cw);
@@ -491,6 +495,7 @@ static int32_t streamguard_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 	if(gone < 19*1000) {
 		return ERROR;
 	}
+	reader->emm_last = now; // issue #39: throttle was never armed, EMM flood could wedge card after minutes
 
 	if(SCT_LEN(ep->emm) < 8) {
 		rdr_log(reader, "error: emm data too short (%d < 8)!", SCT_LEN(ep->emm));
@@ -499,7 +504,7 @@ static int32_t streamguard_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 
 	if(cas_version >= 30 && ep->emm[0] == 0x83){
 		rdr_log(reader, "Receive refresh cmd");
-		return ERROR;
+		return OK; // handled/skip: ERROR caused endless EMM retries
 	}
 
 	len = SCT_LEN(ep->emm);

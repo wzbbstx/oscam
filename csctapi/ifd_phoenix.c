@@ -110,49 +110,88 @@ int32_t Phoenix_GetStatus(struct s_reader *reader, int32_t *status)
 int32_t Phoenix_Reset(struct s_reader *reader, ATR *atr)
 {
 	rdr_log_dbg(reader, D_IFD, "Resetting card");
-	int32_t ret;
-	int32_t i;
+	int32_t ret = ERROR;
 	unsigned char buf[ATR_MAX_SIZE];
 	int32_t parity[3] = {PARITY_EVEN, PARITY_ODD, PARITY_NONE};
-
-	call(IO_Serial_SetBaudrate(reader, DEFAULT_BAUDRATE));
+	// Universal (Phoenix/Smartmouse) readers have a fixed crystal that
+	// OSCam cannot switch, commonly 3.57/4/5/6/8 MHz. The ATR baudrate is
+	// crystal/372, so a 6 MHz reader sends ATR at 16129 bps, not 9600.
+	// Probe the configured crystal first, then the common ones, so cards
+	// like Tongfang NTIC2 (49 43 32) / NTIC3 (49 43 33) are detected on
+	// universal readers regardless of the crystal switch position.
+	int32_t crystals[] = {357, 600, 800, 400, 500, 368, 1000};
+	int32_t num_crystals = sizeof(crystals) / sizeof(crystals[0]);
 
 	const struct s_cardreader *crdr_ops = reader->crdr;
 	if (!crdr_ops) return ERROR;
 
-	for(i = 0; i < 3; i++)
+	// Put configured crystal first
+	for(int32_t i = 0; i < num_crystals; i++)
 	{
-		if(crdr_ops->flush) { IO_Serial_Flush(reader); }
-		if(crdr_ops->set_parity) { IO_Serial_SetParity(reader, parity[i]); }
+		if(crystals[i] == reader->mhz && i > 0)
+		{
+			crystals[i] = crystals[0];
+			crystals[0] = reader->mhz;
+			break;
+		}
+	}
 
-		ret = ERROR;
+	for(int32_t p = 0; p < 3 && ret != OK; p++)
+	{
+		for(int32_t c = 0; c < num_crystals && ret != OK; c++)
+		{
+			// Skip duplicate crystal values
+			bool duplicate = false;
+			for(int32_t i = 0; i < c; i++)
+				{ if(crystals[i] == crystals[c]) { duplicate = true; } }
+			if(duplicate) { continue; }
 
-		IO_Serial_Ioctl_Lock(reader, 1);
-		if(reader_use_gpio(reader))
-			{ set_gpio(reader, 0); }
-		else
-			{ IO_Serial_RTS_Set(reader); }
+			uint32_t baudrate = (crystals[c] == 357) ? DEFAULT_BAUDRATE
+					: (uint32_t)(crystals[c] * 10000 / 372);
+			if(IO_Serial_SetBaudrate(reader, baudrate)) { continue; }
+			if(crdr_ops->flush) { IO_Serial_Flush(reader); }
+			if(crdr_ops->set_parity) { IO_Serial_SetParity(reader, parity[p]); }
 
-		cs_sleepms(50);
+			IO_Serial_Ioctl_Lock(reader, 1);
+			if(reader_use_gpio(reader))
+				{ set_gpio(reader, 0); }
+			else
+				{ IO_Serial_RTS_Set(reader); }
+			cs_sleepms(50);
+			if(reader_use_gpio(reader))
+				{ set_gpio_input(reader); }
+			else
+				{ IO_Serial_RTS_Clr(reader); }
+			cs_sleepms(50);
+			IO_Serial_Ioctl_Lock(reader, 0);
 
-		// felix: set card reset hi (inactive)
-		if(reader_use_gpio(reader))
-			{ set_gpio_input(reader); }
-		else
-			{ IO_Serial_RTS_Clr(reader); }
-		cs_sleepms(50);
-		IO_Serial_Ioctl_Lock(reader, 0);
+			int32_t n = 0;
+			while(n < ATR_MAX_SIZE && !IO_Serial_Read(reader, 0, ATR_TIMEOUT, 1, buf + n))
+			{
+				n++;
+				// Wrong baudrate gives garbage: bail out early
+				if(n == 1 && buf[0] != 0x3B && buf[0] != 0x3F && buf[0] != 0x03)
+					{ break; }
+				// Stop as soon as a complete ATR has been received
+				if(n >= 2 && ATR_InitFromArray(atr, buf, n) == OK
+						&& atr->length == (uint32_t)n
+						&& atr->hbn == (buf[1] & 0x0F))
+					{ break; }
+			}
+			if(n < 2) { continue; }
+			if(ATR_InitFromArray(atr, buf, n) != OK) { continue; }
+			if(atr->length > (uint32_t)n) { continue; }
 
-		int32_t n = 0;
-		while(n < ATR_MAX_SIZE && !IO_Serial_Read(reader, 0, ATR_TIMEOUT, 1, buf + n))
-			{ n++; }
-		if(n == 0)
-			{ continue; }
-		if(ATR_InitFromArray(atr, buf, n) != ERROR)
-			{ ret = OK; }
-		// Successfully retrieve ATR
-		if(ret == OK)
-			{ break; }
+			ret = OK;
+			if(crystals[c] != reader->mhz)
+			{
+				rdr_log(reader, "ATR detected at %u bps: universal reader crystal is %.2f MHz, "
+						"adjusting mhz/cardmhz from %d to %d",
+						baudrate, crystals[c] / 100.0, reader->mhz, crystals[c]);
+				reader->mhz = crystals[c];
+				reader->cardmhz = crystals[c];
+			}
+		}
 	}
 
 	return ret;

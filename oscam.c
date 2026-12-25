@@ -511,6 +511,8 @@ static void write_versionfile(bool use_stdout)
 		write_readerconf(READER_BULCRYPT, "Bulcrypt");
 		write_readerconf(READER_GRIFFIN, "Griffin");
 		write_readerconf(READER_DGCRYPT, "DGCrypt");
+		write_readerconf(READER_BCAS, "B-CAS/MULTI2");
+		write_readerconf(READER_QUANZHI, "Quanzhi");
 		fprintf(fp, "\n");
 		write_cardreaderconf(CARDREADER_PHOENIX, "phoenix");
 		write_cardreaderconf(CARDREADER_DRECAS, "drecas");
@@ -1783,6 +1785,18 @@ const struct s_cardsystem *cardsystems[] =
 #endif
 #ifdef READER_DGCRYPT
 	&reader_dgcrypt,
+#endif
+#ifdef READER_STREAMGUARD
+	&reader_streamguard,
+#endif
+#ifdef READER_JET
+	&reader_jet,
+#endif
+#ifdef READER_BCAS
+	&reader_bcas,
+#endif
+#ifdef READER_QUANZHI
+	&reader_quanzhi,
 #endif
 	NULL
 };

@@ -87,8 +87,16 @@ int32_t card_write(struct s_reader *reader, const uint8_t *cmd, const uint8_t *d
 			datalen = cmd[4];
 		}
 		if(reader->card_atr_length >= 13 && !memcmp(reader->card_atr + 5, "DVN TECH", 8))
+		{
+			/* DVN Jetcas cards expect a 90 00 trailer after the APDU
+			 * data. Raw T0 readers send it as-is, but PC/SC validates
+			 * the APDU: Lc must cover the trailer or SCardTransmit
+			 * rejects the command and card init fails with
+			 * "card system not supported" (issue #47). */
 			datalen += 2;
-
+			if(reader->crdr && !strcmp(reader->crdr->desc, "pcsc"))
+				{ buf[4] = (uint8_t)datalen; }
+		}
 		memcpy(buf + CMD_LEN, data, datalen);
 		return (reader_cmd2icc(reader, buf, CMD_LEN + datalen, response, response_length));
 	}

@@ -25,8 +25,11 @@ static const uint8_t vendor_key[32] = {0x54, 0xF5, 0x53, 0x12, 0xEA, 0xD4, 0xEC,
 		return ERROR;\
 	}\
 	rdr_log_dump_dbg(reader, D_DEVICE, __cmd_tmp, __cmd_tmp[4] + 7, "%s cmd(encrypt) :", title);\
-	write_cmd(__cmd_tmp, __cmd_tmp + 5);\
-	if(cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00){\
+	if(card_write(reader, __cmd_tmp, __cmd_tmp + 5, cta_res, &cta_lr)){\
+		rdr_log(reader, "error: %s failed... (card write failed, check reader protocol)", title);\
+		return ERROR;\
+	}\
+	if(cta_lr < 2 || cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00){\
 		rdr_log(reader, "error: %s failed... ", title);\
 		return ERROR;\
 	}\
@@ -44,8 +47,11 @@ static const uint8_t vendor_key[32] = {0x54, 0xF5, 0x53, 0x12, 0xEA, 0xD4, 0xEC,
 	rdr_log_dump_dbg(reader, D_DEVICE, __cmd_buf, len + 2, "%s cmd :", title);\
 	if(jet_encrypt(reader, ins, __cmd_buf, len + 2, __cmd_tmp, sizeof(__cmd_tmp))){\
 		rdr_log_dump_dbg(reader, D_DEVICE, __cmd_tmp, __cmd_tmp[4] + 7, "%s cmd(encrypt) :",title);\
-		write_cmd(__cmd_tmp, __cmd_tmp + 5);\
-		if(cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00){\
+		if(card_write(reader, __cmd_tmp, __cmd_tmp + 5, cta_res, &cta_lr)){\
+			rdr_log(reader, "warning: %s failed... (card write failed)", title);\
+			cta_lr = 0; memset(cta_res, 0, CTA_RES_LEN);\
+		}\
+		else if(cta_lr < 2 || cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00){\
 			rdr_log(reader, "warning: %s failed... ", title);\
 		}\
 	}\

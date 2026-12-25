@@ -1252,6 +1252,7 @@ static int32_t videoguard2_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 			uint8_t buff_0F[6] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 			uint8_t buff_56[8] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 			uint8_t buff_55[1] = { 0x00 };
+			int32_t cw2_present = 0; // issue #42: tag 0x25 CW2 must get same overcrypt decryption as CW1
 			uint8_t tag, t_len;
 			uint8_t *t_body;
 			int32_t payloadLen = rbuff[4];
@@ -1275,6 +1276,7 @@ static int32_t videoguard2_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 
 					case 0x25: // CW2 tag
 						memcpy(ea->cw + 8, t_body +1, 8);
+						cw2_present = 1;
 						break;
 
 					case 0x55: // cw crypt info tag
@@ -1414,11 +1416,13 @@ static int32_t videoguard2_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 								if(reader->k1_unique[16] == 0x08){
 									rdr_log_dbg(reader, D_READER, "use k1(DES) for CW decryption in unique pairing mode");
 									des_ecb_decrypt(ea->cw, reader->k1_unique, 0x08);
+								if(cw2_present) { des_ecb_decrypt(ea->cw + 8, reader->k1_unique, 0x08); }
 								}
 								else
 								{
 									rdr_log_dbg(reader, D_READER, "use k1(3DES) for CW decryption in unique pairing mode");
 									des_ecb3_decrypt(ea->cw, reader->k1_unique);
+								if(cw2_present) { des_ecb3_decrypt(ea->cw + 8, reader->k1_unique); }
 								}
 								if(er->ecm[0] & 1){ //log decrypted CW
 									rdr_log_dbg(reader, D_READER, "decrypted CW is: 0000000000000000%02X%02X%02X%02X%02X%02X%02X%02X", ea->cw[0], ea->cw[1], ea->cw[2], ea->cw[3], ea->cw[4], ea->cw[5], ea->cw[6], ea->cw[7]);
@@ -1428,7 +1432,7 @@ static int32_t videoguard2_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 							}
 							else
 							{
-								rdr_log_dbg(reader, D_READER, "k1 for unique pairing mode is not set");
+								rdr_log(reader, "classD3 ins54: CW overcrypt (unique pairing) but k1_unique not set - set k1_unique + ins7e in oscam.server");
 								return ERROR;
 							}
 						}
@@ -1471,11 +1475,13 @@ static int32_t videoguard2_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 								if(reader->k1_generic[16] == 0x08){
 									rdr_log_dbg(reader, D_READER, "use k1(DES) for CW decryption in generic pairing mode");
 									des_ecb_decrypt(ea->cw, reader->k1_generic, 0x08);
+								if(cw2_present) { des_ecb_decrypt(ea->cw + 8, reader->k1_generic, 0x08); }
 								}
 								else
 								{
 									rdr_log_dbg(reader, D_READER, "use k1(3DES) for CW decryption in generic pairing mode");
 									des_ecb3_decrypt(ea->cw, reader->k1_generic);
+								if(cw2_present) { des_ecb3_decrypt(ea->cw + 8, reader->k1_generic); }
 								}
 								if(er->ecm[0] & 1){ //log decrypted CW
 									rdr_log_dbg(reader, D_READER, "decrypted CW is: 0000000000000000%02X%02X%02X%02X%02X%02X%02X%02X", ea->cw[0], ea->cw[1], ea->cw[2], ea->cw[3], ea->cw[4], ea->cw[5], ea->cw[6], ea->cw[7]);
@@ -1485,7 +1491,7 @@ static int32_t videoguard2_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 							}
 							else
 							{
-								rdr_log_dbg(reader, D_READER, "k1 for generic pairing mode is not set");
+								rdr_log(reader, "classD3 ins54: CW overcrypt (generic pairing) but k1_generic not set - set k1_generic + ins7e in oscam.server");
 								return ERROR;
 							}
 						}

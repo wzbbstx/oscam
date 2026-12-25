@@ -920,8 +920,10 @@ static int32_t irdeto_get_emm_filter(struct s_reader *rdr, struct s_csystem_emm_
 		memset(&filters[idx].mask[2], 0xFF, 3);
 		idx++;
 
-		// Shared on Hex Serial only for Betacrypt
-		if(caid_is_betacrypt(rdr->caid))
+		// Shared on Hex Serial: Betacrypt and Irdeto (issue #13: CN Irdeto
+		// 0606 authorisation arrives as hexserial-shared EMM; without this
+		// dvbapi filter it never reaches the card and entitlements expire)
+		if(1)
 		{
 			filters[idx].type = EMM_SHARED;
 			filters[idx].enabled = 1;

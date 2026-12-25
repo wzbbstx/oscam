@@ -260,6 +260,8 @@ $(eval $(call prepare_use_flags,SSL,ssl))
 $(eval $(call prepare_use_flags,LIBCRYPTO,))
 $(eval $(call prepare_use_flags,LIBUSB,libusb))
 $(eval $(call prepare_use_flags,PCSC,pcsc))
+DEFAULT_LIBARIBB25_FLAGS = -Ilibaribb25/aribb25
+$(eval $(call prepare_use_flags,LIBARIBB25,libaribb25))
 $(eval $(call prepare_use_flags,LIBDVBCSA,libdvbcsa))
 $(eval $(call prepare_use_flags,COMPRESS,upx))
 
@@ -462,6 +464,19 @@ SRC-$(CONFIG_READER_SECA) += reader-seca.c
 SRC-$(CONFIG_READER_TONGFANG) += reader-tongfang.c
 SRC-$(CONFIG_READER_STREAMGUARD) += reader-streamguard.c
 SRC-$(CONFIG_READER_JET) += reader-jet.c
+SRC-$(CONFIG_READER_BCAS) += reader-bcas.c
+SRC-$(CONFIG_READER_QUANZHI) += reader-quanzhi.c
+SRC-$(CONFIG_READER_BCAS) += cscrypt/multi2.c
+ifdef USE_LIBARIBB25
+# Vendored libaribb25 (ARIB STD-B25/B1, Apache-2.0): TS descrambling +
+# B-CAS card access via PC/SC. Build with: make USE_PCSC=1 USE_LIBARIBB25=1
+SRC-y += libaribb25/aribb25/arib_std_b25.c
+SRC-y += libaribb25/aribb25/b_cas_card.c
+SRC-y += libaribb25/aribb25/multi2.c
+SRC-y += libaribb25/aribb25/multi2_simd.c
+SRC-y += libaribb25/aribb25/ts_section_parser.c
+SRC-y += libaribb25/aribb25/version_b25.c
+endif
 SRC-$(CONFIG_READER_VIACCESS) += reader-viaccess.c
 SRC-$(CONFIG_READER_VIDEOGUARD) += reader-videoguard-common.c
 SRC-$(CONFIG_READER_VIDEOGUARD) += reader-videoguard1.c
@@ -650,7 +665,6 @@ README.config:
 help:
 	@-printf "\
 OSCam build system documentation\n\
-================================\n\
 \n\
  Build variables:\n\
    The build variables are set on the make command line and control the build\n\

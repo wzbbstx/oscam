@@ -1732,6 +1732,12 @@ struct s_reader										// contains device info, reader info and card info
 	uint8_t			stbid[8];
 	uint8_t			stbid_length;
 #endif
+#ifdef READER_BCAS
+	uint8_t			bcas_system_key[32];	// MULTI2 system key from B-CAS INT
+	uint8_t			bcas_init_cbc[8];	// MULTI2 initial CBC vector
+	uint16_t		bcas_ca_system_id;
+	uint8_t			bcas_b1;		// 1 = SKY PerfecTV STD-B1 variant
+#endif
 #ifdef READER_JET
 	uint8_t			jet_vendor_key[32];
 	uint8_t			jet_comm_key[8];
@@ -2800,7 +2806,7 @@ static inline bool caid_is_bulcrypt(uint16_t caid) { return caid == 0x5581 || ca
 static inline bool caid_is_dre(uint16_t caid) { return caid == 0x4AE0 || caid == 0x4AE1 || caid == 0x2710;}
 static inline bool caid_is_streamguard(uint16_t caid) { return caid == 0x4AD2 || caid == 0x4AD3; }
 static inline bool caid_is_dvn(uint16_t caid) { return caid == 0x4A30; }
-static inline bool caid_is_tongfang(uint16_t caid) { return (caid == 0x4A02) || (caid >= 0x4B00 && caid <= 0x4BFF); }
+static inline bool caid_is_tongfang(uint16_t caid) { return (caid == 0x4A02) || (caid == 0xCA02) || (caid == 0x4A0E) || (caid >= 0x4B00 && caid <= 0x4BFF); }
 #if defined(WITH_EXTENDED_CW) || defined(MODULE_STREAMRELAY)
 static inline bool select_csa_alt(const ECM_REQUEST *er) {
 	return (caid_is_videoguard(er->caid) && er->ecm[4] != 0 && (er->ecm[2] - er->ecm[4]) == 4);

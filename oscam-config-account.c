@@ -11,9 +11,7 @@
 #include "oscam-garbage.h"
 #include "oscam-lock.h"
 #include "oscam-string.h"
-#ifdef CS_CACHEEX_AIO
 #include "module-cacheex.h"
-#endif
 #define cs_user "oscam.user"
 
 static void account_tosleep_fn(const char *token, char *value, void *setting, FILE *f)
@@ -77,9 +75,8 @@ static void account_allowedprotocols_fn(const char *token, char *value, void *se
 		account->allowedprotocols = 0;
 		if(cs_strlen(value) > 3)
 		{
-			int i;
 			char *ptr, *saveptr1 = NULL;
-			for(i = 0, ptr = strtok_r(value, ",", &saveptr1); ptr; ptr = strtok_r(NULL, ",", &saveptr1), i++)
+			for(ptr = strtok_r(value, ",", &saveptr1); ptr; ptr = strtok_r(NULL, ",", &saveptr1))
 			{
 				if(streq(ptr, "camd33"))        { account->allowedprotocols |= LIS_CAMD33TCP; }
 				else if(streq(ptr, "camd35"))   { account->allowedprotocols |= LIS_CAMD35UDP; }
@@ -159,7 +156,7 @@ static void account_expdate_fn(const char *token, char *value, void *setting, FI
 	{
 		if(!value[0])
 		{
-			account->expirationdate = (time_t)NULL;
+			account->expirationdate = (time_t)0;
 			return;
 		}
 		int i;
@@ -202,7 +199,7 @@ static void account_allowedtimeframe_fn(const char *token, char *value, void *se
 {
 	struct s_auth *account = setting;
 	int32_t i, j, t, startt, endt;
-	char *dest;
+	const char *dest;
 	uint8_t day_idx;
 	int32_t allowed[4];
 	uint32_t tempo = 0;
@@ -344,17 +341,41 @@ static void account_tuntab_fn(const char *token, char *value, void *setting, FIL
 
 void group_fn(const char *token, char *value, void *setting, FILE *f)
 {
-	uint64_t *grp = setting;
+	group_t *grp = setting;
 	if(value)
 	{
 		char *ptr1, *saveptr1 = NULL;
+		int32_t dropped = 0;
 		*grp = 0;
 		for(ptr1 = strtok_r(value, ",", &saveptr1); ptr1; ptr1 = strtok_r(NULL, ",", &saveptr1))
 		{
-			int32_t g;
-			g = atoi(ptr1);
-			if(g > 0 && g < 65)
-				{ *grp |= (((uint64_t)1) << (g - 1)); }
+			char *endptr = NULL;
+			long g;
+			char *group_str = trim(ptr1);
+
+			errno = 0;
+			g = strtol(group_str, &endptr, 10);
+
+			if(endptr == group_str || *endptr != '\0' || errno)
+			{
+				cs_log("WARNING: invalid %s entry '%s' ignored", token, group_str);
+				dropped++;
+				continue;
+			}
+
+			if(g <= 0 || g > GROUP_BITS)
+			{
+				cs_log("WARNING: %s entry '%s' out of range 1..%d ignored", token, group_str, GROUP_BITS);
+				dropped++;
+				continue;
+			}
+
+			*grp |= (((group_t)1) << ((int32_t)g - 1));
+		}
+
+		if(dropped)
+		{
+			cs_log("WARNING: %d invalid/out-of-range %s entr%s ignored", dropped, token, dropped > 1 ? "ies" : "y");
 		}
 		return;
 	}
@@ -428,10 +449,12 @@ static void account_fixups_fn(void *var)
 #endif
 #if defined(CS_CACHEEX_AIO)
 	// lgo-ctab -> lgo-ftab port
+	cacheex_filter_wrlock();
 	caidtab2ftab_add(&account->cacheex.localgenerated_only_in_caidtab, &account->cacheex.lg_only_in_tab);
 	caidtab_clear(&account->cacheex.localgenerated_only_in_caidtab);
 	caidtab2ftab_add(&account->cacheex.localgenerated_only_caidtab, &account->cacheex.lg_only_tab);
 	caidtab_clear(&account->cacheex.localgenerated_only_caidtab);
+	cacheex_filter_unlock();
 #endif
 #if defined(CS_ANTICASC) || defined(CS_CACHEEX_AIO)
 }
@@ -496,12 +519,12 @@ static const struct config_list account_opts[] =
 	DEF_OPT_UINT8("cacheex_lg_only_remote_settings", OFS(cacheex.lg_only_remote_settings), 1),
 	DEF_OPT_UINT8("cacheex_localgenerated_only", OFS(cacheex.localgenerated_only), 0),
 	DEF_OPT_FUNC("cacheex_localgenerated_only_caid", OFS(cacheex.localgenerated_only_caidtab), check_caidtab_fn),
-	DEF_OPT_FUNC_X("cacheex_lg_only_tab"       , OFS(cacheex.lg_only_tab),     ftab_fn, 0),
+	DEF_OPT_FUNC("cacheex_lg_only_tab"         , OFS(cacheex.lg_only_tab),     cacheex_ftab_fn),
 	DEF_OPT_UINT8("cacheex_lg_only_in_aio_only", OFS(cacheex.lg_only_in_aio_only), 0),
 	DEF_OPT_UINT8("cacheex_localgenerated_only_in", OFS(cacheex.localgenerated_only_in), 0),
 	DEF_OPT_FUNC("cacheex_localgenerated_only_in_caid", OFS(cacheex.localgenerated_only_in_caidtab), check_caidtab_fn),
-	DEF_OPT_FUNC_X("cacheex_lg_only_in_tab"    , OFS(cacheex.lg_only_in_tab),   ftab_fn, 0),
-	DEF_OPT_FUNC("cacheex_nopushafter"         , OFS(cacheex.cacheex_nopushafter_tab), caidvaluetab_fn),
+	DEF_OPT_FUNC("cacheex_lg_only_in_tab"      , OFS(cacheex.lg_only_in_tab),   cacheex_ftab_fn),
+	DEF_OPT_FUNC("cacheex_nopushafter"         , OFS(cacheex.cacheex_nopushafter_tab), cacheex_caidvaluetab_fn),
 #endif
 #endif
 #ifdef MODULE_CCCAM
@@ -545,11 +568,11 @@ void account_set_defaults(struct s_auth *account)
 	config_list_set_defaults(account_opts, account);
 }
 
-struct s_auth *init_userdb(void)
+static int32_t load_userdb(struct s_auth **out_accounts)
 {
 	FILE *fp = open_config_file(cs_user);
 	if(!fp)
-		{ return NULL; }
+		{ return -1; }
 
 	struct s_auth *authptr = NULL;
 	int32_t tag = 0, nr = 0, expired = 0, disabled = 0;
@@ -557,7 +580,10 @@ struct s_auth *init_userdb(void)
 	struct s_auth *account = NULL;
 	struct s_auth *probe = NULL;
 	if(!cs_malloc(&token, MAXLINESIZE))
-		{ return NULL; }
+	{
+		fclose(fp);
+		return -1;
+	}
 
 	while(fgets(token, MAXLINESIZE, fp))
 	{
@@ -571,7 +597,12 @@ struct s_auth *init_userdb(void)
 			token[l - 1] = 0;
 			tag = streq("account", strtolower(token + 1));
 			if(!cs_malloc(&ptr, sizeof(struct s_auth)))
-				{ break; }
+			{
+				NULLFREE(token);
+				fclose(fp);
+				init_free_userdb(authptr);
+				return -1;
+			}
 			if(account)
 				{ account->next = ptr; }
 			else
@@ -619,6 +650,15 @@ struct s_auth *init_userdb(void)
 			{ ++disabled; }
 	}
 	cs_log("userdb reloaded: %d accounts loaded, %d expired, %d disabled", nr, expired, disabled);
+	*out_accounts = authptr;
+	return 0;
+}
+
+struct s_auth *init_userdb(void)
+{
+	struct s_auth *authptr = NULL;
+	if(load_userdb(&authptr) != 0)
+		{ return NULL; }
 	return authptr;
 }
 
@@ -639,6 +679,7 @@ int32_t init_free_userdb(struct s_auth *ptr)
 		NULLFREE(ptr->cltab.aclass);
 		NULLFREE(ptr->cltab.bclass);
 #ifdef CS_CACHEEX
+		cacheex_filter_wrlock();
 		cecspvaluetab_clear(&ptr->cacheex.filter_caidtab);
 		ftab_clear(&ptr->disablecrccacheex_only_for);
 #ifdef CS_CACHEEX_AIO
@@ -648,6 +689,7 @@ int32_t init_free_userdb(struct s_auth *ptr)
 		ftab_clear(&ptr->cacheex.lg_only_in_tab);
 		caidvaluetab_clear(&ptr->cacheex.cacheex_nopushafter_tab);
 #endif
+		cacheex_filter_unlock();
 #endif
 #ifdef WITH_LB
 		caidvaluetab_clear(&ptr->lb_nbest_readers_tab);
@@ -678,7 +720,12 @@ int32_t write_userdb(void)
 void cs_accounts_chk(void)
 {
 	struct s_auth *account1, *account2;
-	struct s_auth *new_accounts = init_userdb();
+	struct s_auth *new_accounts = NULL;
+	if(load_userdb(&new_accounts) != 0)
+	{
+		cs_log("userdb reload failed: keeping existing accounts");
+		return;
+	}
 	cs_writelock(__func__, &config_lock);
 	struct s_auth *old_accounts = cfg.account;
 	for(account1 = cfg.account; account1; account1 = account1->next)

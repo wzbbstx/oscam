@@ -5,6 +5,7 @@
 #include "cscrypt/md5.h"
 #include "module-anticasc.h"
 #include "module-cccam.h"
+#include "module-gbox.h"
 #include "module-webif.h"
 #include "oscam-array.h"
 #include "oscam-conf-chk.h"
@@ -82,7 +83,7 @@ const char *remote_txt(void)
 
 const char *client_get_proto(struct s_client *cl)
 {
-	const char *ctyp;
+	const char *ctyp = "unknown";
 	switch(cl->typ)
 	{
 		case 's':
@@ -113,6 +114,7 @@ const char *client_get_proto(struct s_client *cl)
 
 		default:
 			ctyp = get_module(cl)->desc;
+			break;
 	}
 	return ctyp;
 }
@@ -143,7 +145,7 @@ static void cs_fake_client(struct s_client *client, char *usr, int32_t uniq, IN_
 		if(cl != client && cl->typ == 'c' && !cl->dup && account && streq(account->usr, usr)
 			&& uniq < 5 && ((uniq % 2) || !IP_EQUAL(cl->ip, ip)))
 		{
-			char buf[20];
+			char buf[INET6_ADDRSTRLEN];
 
 			con_count++;
 			if(con_count <= account->max_connections)
@@ -201,14 +203,28 @@ static void cs_fake_client(struct s_client *client, char *usr, int32_t uniq, IN_
 
 /* Resolves the ip of the hostname of the specified account and saves it in account->dynip.
    If the hostname is not configured, the ip is set to 0. */
-static void cs_user_resolve(struct s_auth *account)
+static void cs_user_resolve(struct s_auth *account
+#ifdef IPV6SUPPORT
+, uint8_t ipv4force
+#endif
+)
 {
 	if(account->dyndns)
 	{
 		IN_ADDR_T lastip;
 		IP_ASSIGN(lastip, account->dynip);
-		cs_resolve(account->dyndns, &account->dynip, NULL, NULL);
-
+#ifdef IPV6SUPPORT
+		if (ipv4force)
+		{
+			cs_resolve_v4(account->dyndns, &account->dynip, NULL, NULL);
+		}
+		else
+		{
+#endif
+			cs_resolve(account->dyndns, &account->dynip, NULL, NULL);
+#ifdef IPV6SUPPORT
+		}
+#endif
 		if(!IP_EQUAL(lastip, account->dynip))
 		{
 			cs_log("%s: resolved ip=%s", account->dyndns, cs_inet_ntoa(account->dynip));
@@ -373,8 +389,7 @@ int32_t cs_auth_client(struct s_client *client, struct s_auth *account, const ch
 	char *t_msg[] = { buf, "invalid access", "invalid ip", "unknown reason", "protocol not allowed" };
 	struct s_module *module = get_module(client);
 
-	memset(&client->grp, 0xff, sizeof(uint64_t));
-	//client->grp=0xffffffffffffff;
+	memset(&client->grp, 0xff, sizeof(client->grp));
 	if((intptr_t)account != 0 && (intptr_t)account != -1 && account->disabled)
 	{
 		cs_add_violation(client, account->usr);
@@ -424,7 +439,14 @@ int32_t cs_auth_client(struct s_client *client, struct s_auth *account, const ch
 			if(IP_ISSET(client->ip) && account->dyndns)
 			{
 				if(!IP_EQUAL(client->ip, account->dynip))
+#ifndef IPV6SUPPORT
 					{ cs_user_resolve(account); }
+#else
+					{ cs_user_resolve(account, 0); }
+				// fallback to ipv4 if ipv6 not matching
+				if (!IP_EQUAL(client->ip, account->dynip))
+					{ cs_user_resolve(account, 1); }
+#endif
 				if(!IP_EQUAL(client->ip, account->dynip))
 				{
 					cs_add_violation(client, account->usr);
@@ -542,7 +564,7 @@ int32_t cs_auth_client(struct s_client *client, struct s_auth *account, const ch
 
 void cs_disconnect_client(struct s_client *client)
 {
-	char buf[32] = { 0 };
+	char buf[INET6_ADDRSTRLEN + 6] = { 0 };
 
 	if(IP_ISSET(client->ip))
 	{
@@ -573,9 +595,6 @@ void kill_all_clients(void)
 				cs_log("killing client %s", cl->account->usr);
 			}
 			kill_thread(cl);
-#ifdef CS_CACHEEX_AIO
-			ll_destroy_data(&cl->ll_cacheex_stats);
-#endif
 		}
 	}
 	NULLFREE(processUsername);
@@ -730,6 +749,13 @@ void client_check_status(struct s_client *cl)
 				break;
 			}
 
+			// Bootstrap retries must work before an incoming GBox client exists.
+			if(gbox_reader_hello_pending(cl))
+			{
+				add_job(cl, ACTION_READER_GBOX_HELLO, NULL, 0);
+				break;
+			}
+
 			// execute reader do idle on proxy reader after a certain time (rdr->tcp_ito = inactivitytimeout)
 			// disconnect when no keepalive available
 			if((rdr->tcp_ito && is_cascading_reader(rdr)) || (rdr->typ == R_CCCAM) || (rdr->typ == R_CAMD35) || (rdr->typ == R_CS378X) || (rdr->typ == R_SCAM) || (rdr->tcp_ito != 0 && rdr->typ == R_RADEGAST))
@@ -861,6 +887,16 @@ void free_client(struct s_client *cl)
 	if(cl->pfd)
 	{
 		close(cl->pfd);
+		cl->pfd = 0;
+	}
+
+	if(rdr)
+	{
+		uint64_t restart_id = reader_cleanup_get_id(rdr);
+		if(reader_cleanup_done(rdr, cl) && restart_id)
+		{
+			restart_cardreader_by_id(restart_id);
+		}
 	}
 
 	// Clean all remaining structures
@@ -874,6 +910,9 @@ void free_client(struct s_client *cl)
 	}
 
 	ll_destroy_data(&cl->cascadeusers);
+#ifdef CS_CACHEEX
+	ll_destroy_data(&cl->ll_cacheex_stats);
+#endif
 
 	ftab_clear(&cl->ftab);
 	ftab_clear(&cl->fchid);

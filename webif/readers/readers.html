@@ -26,9 +26,9 @@
 		</UL>
 	</DIV>
 	<DIV ID="newinsert">
-		<form action="readerconfig.html" method="get" name="new_insert" onsubmit="return chkinsert(document.new_insert.label.value)">
+		<form action="readerconfig.html" method="post" name="new_insert" onsubmit="return chkinsert(document.new_insert.label.value)">
 			<TABLE CLASS="readers">
-				<TR><TH>NEW Reader Label: <input type="text" name="label" value="##NEXTREADER##">  Protocol: <select name="protocol">##ADDPROTOCOL##</select><input type="submit" name="action" value="Add" title="Add New Reader"></TH></TR>
+				<TR><TH>NEW Reader Label: <input type="text" name="label" value="##NEXTREADER##">  Protocol: <select name="protocol">##ADDPROTOCOL##</select><input type="submit" name="action" value="Add" title="Add New Reader" ##BTNDISABLED##></TH></TR>
 			</TABLE>
 		</form>
 	</DIV>
@@ -40,7 +40,7 @@
 	<TABLE ID="dataTable" CLASS="readers">
 	<THEAD>
 		<TR>
-			<TH COLSPAN="4"></TH>
+			<TH COLSPAN="5"></TH>
 			<TH COLSPAN="4">ECM</TH>
 			<TH COLSPAN="4">EMM</TH>
 ##TPLREADERLBWU##
@@ -49,6 +49,7 @@
 		<TR id="headline">
 			<TH>On/Off</TH>
 			<TH data-sort="string-ins" class="sortable">Reader</TH>
+			<TH data-sort="ip" class="sortable">Status<BR>Address</TH>
 			<TH data-sort="string-ins" class="sortable">Protocol</TH>
 			<TH>Groups</TH>
 			<TH data-sort="int" data-sort-default="desc" class="sortable">OK</TH>

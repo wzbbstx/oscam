@@ -61,7 +61,7 @@ static inline void xxor(uint8_t *data, int32_t len, const uint8_t *v1, const uin
 static void scam_generate_deskey(char *keyString, uint8_t *desKey)
 {
 	uint8_t iv[8], *tmpKey;
-	int32_t i, passLen, alignedPassLen;
+	uint32_t i, passLen, alignedPassLen;
 	uint32_t key_schedule[32];
 
 	memset(iv, 0, 8);
@@ -653,6 +653,7 @@ static int32_t scam_client_init(struct s_client *cl)
 	}
 
 	if(!cl->scam && !cs_malloc(&cl->scam, sizeof(struct scam_data))) {
+		network_tcp_connection_close(cl->reader, "alloc error");
 		return 0;
 	}
 
@@ -663,7 +664,7 @@ static int32_t scam_client_init(struct s_client *cl)
 	cl->reader->card_status = CARD_INSERTED;
 	cl->reader->last_g = cl->reader->last_s = time((time_t *)0);
 
-	cs_log_dbg(D_CLIENT, "scam: last_s=%ld, last_g=%ld", cl->reader->last_s, cl->reader->last_g);
+	cs_log_dbg(D_CLIENT, "scam: last_s=%" PRId64 ", last_g=%" PRId64, (int64_t)cl->reader->last_s, (int64_t)cl->reader->last_g);
 
 	cl->pfd = cl->udp_fd;
 

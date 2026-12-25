@@ -7,6 +7,7 @@
 #include "reader-common.h"
 #include "reader-nagra-common.h"
 #include "oscam-work.h"
+#include "oscam-chk.h"
 
 int8_t ins7e11_state = 0;
 
@@ -424,13 +425,13 @@ static int32_t NegotiateSessionKey(struct s_reader *reader)
 
 	if(!csystem_data->is_n3_na)
 	{
-		if (reader->nuid_length == 4) //nuid is set
+		if (reader->cak63nuid_length == 4) //nuid is set
 		{
 			// inject provid
 			cmd2a[26] = reader->prid[0][2];
 			cmd2a[27] = reader->prid[0][3];
 
-			memcpy(&cmd2a[1], reader->nuid, 4); // inject NUID
+			memcpy(&cmd2a[1], reader->cak63nuid, 4); // inject NUID
 
 			if (!do_cmd(reader, 0x2a,0x1E,0xAA,0x42, cmd2a, cta_res, &cta_lr))
 			{
@@ -658,7 +659,7 @@ static void addProvider(struct s_reader *reader, uint8_t *cta_res)
 static int32_t ParseDataType(struct s_reader *reader, uint8_t dt, uint8_t *cta_res, uint16_t cta_lr)
 {
 	struct nagra_data *csystem_data = reader->csystem_data;
-	char ds[36], de[36];
+	char ds[20], de[16];
 	uint16_t chid;
 
 	switch(dt)
@@ -803,11 +804,13 @@ static int32_t nagra2_card_init(struct s_reader *reader, ATR *newatr)
 			return ERROR;
 		}
 
+#ifdef READER_IRDETO
 		if(reader->force_irdeto)
 		{
 			rdr_log(reader, "rsa key configured but irdeto mode forced -> using irdeto mode");
 			return ERROR;
 		}
+#endif
 
 		rdr_log(reader, "rsa key configured -> using nagra mode");
 		is_pure_nagra = 1;
@@ -827,7 +830,11 @@ static int32_t nagra2_card_init(struct s_reader *reader, ATR *newatr)
 		}
 		memcpy(reader->rom, cta_res + 2, 15);
 	}
-	else if(reader->detect_seca_nagra_tunneled_card && memcmp(atr + 7, "pp", 2) == 0 && ((atr[9]&0x0F) >= 10))
+	else if(
+#ifdef READER_NAGRA_MERLIN
+		!reader->cak7_mode &&
+#endif
+		reader->detect_seca_nagra_tunneled_card && memcmp(atr + 7, "pp", 2) == 0 && ((atr[9]&0x0F) >= 10))
 	{
 		rdr_log(reader, "detect seca/nagra tunneled card");
 
@@ -876,7 +883,6 @@ static int32_t nagra2_card_init(struct s_reader *reader, ATR *newatr)
 				return ERROR;
 			}
 		}
-		NULLFREE(reader->csystem_data);
 		return ERROR; // quitting csystem still not having needed commands to run on nagra layer
 	}
 	else
@@ -1393,46 +1399,53 @@ static int32_t nagra2_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, str
 			{
 				rdr_log_dbg(reader, D_READER, "3DES encryption of CWs detected. Using CWPK index:%02X", (csystem_data->ird_info & 7));
 
-				if(reader->cwekey_length != 16)
+				if(reader->cak63cwekey_length != 16)
 				{
 					rdr_log_dbg(reader, D_READER, "ERROR: Invalid CWPK, can not decrypt CW");
 					return ERROR;
 				}
 
-				des_ecb3_decrypt(_cwe0, reader->cwekey);
-				des_ecb3_decrypt(_cwe1, reader->cwekey);
+				des_ecb3_decrypt(_cwe0, reader->cak63cwekey);
+				des_ecb3_decrypt(_cwe1, reader->cak63cwekey);
 				rdr_log_dbg(reader, D_READER, "CW0 after 3DES decrypt: %s", cs_hexdump(1, _cwe0, 8, tmp_dbg, sizeof(tmp_dbg)));
 				rdr_log_dbg(reader, D_READER, "CW1 after 3DES decrypt: %s", cs_hexdump(1, _cwe1, 8, tmp_dbg, sizeof(tmp_dbg)));
 
-				int chkok = 1;
-				if(((_cwe0[0] + _cwe0[1] + _cwe0[2]) & 0xFF) != _cwe0[3])
+				if (!cfg.disablecrccws && !reader->disablecrccws && !chk_if_ignore_checksum((ECM_REQUEST*) er, &cfg.disablecrccws_only_for) && !chk_if_ignore_checksum((ECM_REQUEST*) er, &reader->disablecrccws_only_for))
 				{
-					chkok = 0;
-					rdr_log_dbg(reader, D_READER, "CW0 checksum error [0]");
-				}
+					int chkok = 1;
+					if(((_cwe0[0] + _cwe0[1] + _cwe0[2]) & 0xFF) != _cwe0[3])
+					{
+						chkok = 0;
+						rdr_log_dbg(reader, D_READER, "CW0 checksum error [0]");
+					}
 
-				if(((_cwe0[4] + _cwe0[5] + _cwe0[6]) & 0xFF) != _cwe0[7])
-				{
-					chkok = 0;
-					rdr_log_dbg(reader, D_READER, "CW0 checksum error [1]");
-				}
+					if(((_cwe0[4] + _cwe0[5] + _cwe0[6]) & 0xFF) != _cwe0[7])
+					{
+						chkok = 0;
+						rdr_log_dbg(reader, D_READER, "CW0 checksum error [1]");
+					}
 
-				if(((_cwe1[0] + _cwe1[1] + _cwe1[2]) & 0xFF) != _cwe1[3])
-				{
-					chkok = 0;
-					rdr_log_dbg(reader, D_READER, "CW1 checksum error [0]");
-				}
+					if(((_cwe1[0] + _cwe1[1] + _cwe1[2]) & 0xFF) != _cwe1[3])
+					{
+						chkok = 0;
+						rdr_log_dbg(reader, D_READER, "CW1 checksum error [0]");
+					}
 
-				if(((_cwe1[4] + _cwe1[5] + _cwe1[6]) & 0xFF) != _cwe1[7])
-				{
-					chkok = 0;
-					rdr_log_dbg(reader, D_READER, "CW1 checksum error [1]");
-				}
+					if(((_cwe1[4] + _cwe1[5] + _cwe1[6]) & 0xFF) != _cwe1[7])
+					{
+						chkok = 0;
+						rdr_log_dbg(reader, D_READER, "CW1 checksum error [1]");
+					}
 
-				if(chkok == 0)
+					if(chkok == 0)
+					{
+						rdr_log_dbg(reader, D_READER, "CW Decrypt failed");
+						return ERROR;
+					}
+				}
+				else
 				{
-					rdr_log_dbg(reader, D_READER, "CW Decrypt failed");
-					return ERROR;
+					rdr_log_dbg(reader, D_READER, "checksum test skipped");
 				}
 			}
 

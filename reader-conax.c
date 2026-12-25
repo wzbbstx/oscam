@@ -2,6 +2,52 @@
 #ifdef READER_CONAX
 #include "cscrypt/bn.h"
 #include "reader-common.h"
+#include "cscrypt/des.h"
+
+static int32_t CWPK_CNX(struct s_reader *reader,uint8_t *msg)
+{
+	uint8_t CWp[16], CWs[16];
+
+	memcpy(CWp, msg + 7, 8);
+	memcpy(CWp + 8, msg + 22, 8);
+
+	des_ecb3_decrypt(CWp, reader->cwpk_mod);
+	des_ecb3_decrypt(CWp + 8, reader->cwpk_mod);
+
+	memcpy(CWs, CWp + 4, 4);
+	memcpy(CWs + 4, CWp, 4);
+	memcpy(CWs + 8, CWp + 12, 4);
+	memcpy(CWs + 12, CWp + 8, 4);
+
+	int chkok = 1;
+	if(((CWs[0] + CWs[1] + CWs[2]) & 0xFF) != CWs[3])
+	{
+		chkok = 0;
+		rdr_log(reader, "CW0 checksum error [0]");
+	}
+	if(((CWs[4] + CWs[5] + CWs[6]) & 0xFF) != CWs[7])
+	{
+		chkok = 0;
+		rdr_log(reader, "CW0 checksum error [1]");
+	}
+	if(((CWs[8] + CWs[9] + CWs[10]) & 0xFF) != CWs[11])
+	{
+		chkok = 0;
+		rdr_log(reader, "CW1 checksum error [0]");
+	}
+	if(((CWs[12] + CWs[13] + CWs[14]) & 0xFF) != CWs[15])
+	{
+		chkok = 0;
+		rdr_log(reader, "CW1 checksum error [1]");
+	}
+
+	if(!chkok)
+		return -8;
+
+	memcpy(msg + 7, CWs, 8);
+	memcpy(msg + 22, CWs + 8, 8);
+	return 0;
+}
 
 static int32_t RSA_CNX(struct s_reader *reader, uint8_t *msg, uint8_t *mod, uint8_t *exp, uint32_t cta_lr, uint32_t modbytes, uint32_t expbytes)
 {
@@ -25,6 +71,7 @@ static int32_t RSA_CNX(struct s_reader *reader, uint8_t *msg, uint8_t *mod, uint
 		if(ctx == NULL)
 		{
 			rdr_log_dbg(reader, D_READER, "RSA Error in RSA_CNX");
+			return -1;
 		}
 
 		BN_CTX_start(ctx);
@@ -114,6 +161,26 @@ static int32_t read_record(struct s_reader *reader, const uint8_t *cmd, const ui
 	return (cta_lr - 2);
 }
 
+static int32_t check_pairing(struct s_reader *reader, const uint8_t *cmd, const uint8_t *data, uint8_t *cta_res)
+{
+	uint16_t cta_lr;
+
+	if(reader->cwpk_mod_length)
+	{
+		write_cmd(cmd, data);
+		rdr_log(reader, "CWPK Pairing is active");
+	}
+	else if(reader->rsa_mod_length)
+	{
+		rdr_log(reader, "RSA Pairing is active");
+	}
+	else
+	{
+		rdr_log(reader, "Pairing is not active");
+	}
+	return OK;
+}
+
 static uint8_t PairingECMRotation(struct s_reader *reader, const ECM_REQUEST *er, int32_t n)
 {
 	uint8_t cta_res[CTA_RES_LEN] = { 0x00 };
@@ -147,6 +214,7 @@ static int32_t conax_card_init(struct s_reader *reader, ATR *newatr)
 	uint8_t cta_res[CTA_RES_LEN];
 	int32_t i, j, n;
 	static const uint8_t ins26[] = { 0xDD, 0x26, 0x00, 0x00, 0x03, 0x10, 0x01, 0x40 };
+	static const uint8_t inscp[] = { 0xDD, 0x26, 0x00, 0x00, 0x04, 0x6C, 0x02, 0x10,0x00 };
 	uint8_t ins82[] = { 0xDD, 0x82, 0x00, 0x00, 0x11, 0x11, 0x0f, 0x01, 0xb0, 0x0f, 0xff,
 						0xff, 0xfb, 0x00, 0x00, 0x09, 0x04, 0x0b, 0x00, 0xe0, 0x30, 0x2b };
 
@@ -213,6 +281,7 @@ static int32_t conax_card_init(struct s_reader *reader, ATR *newatr)
 		rdr_log(reader, "Provider: %d Provider-Id: %06X", j + 1, b2i(4, reader->prid[j]));
 		rdr_log_sensitive(reader, "Provider: %d SharedAddress: {%08X}", j + 1, b2i(4, reader->sa[j]));
 	}
+	check_pairing(reader, inscp, inscp + 5, cta_res);
 
 	return OK;
 }
@@ -239,16 +308,37 @@ static int32_t conax_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, stru
 	uint8_t exp[] = { 0x01, 0x00, 0x01 };
 	uint8_t buf[256];
 
+	char ppp = 0x00;
+
 	if((n = check_sct_len(er->ecm, 3, sizeof(er->ecm))) < 0)
 		{ return ERROR; }
 
 	buf[0] = 0x14;
 	buf[1] = n + 1;
 
-	if(0x0 != PairingECMRotation(reader, er, n))
-		{ buf[2] = 2; } // card will answer with encrypted dw
+	if(reader->cwpk_mod_length)
+	{
+		buf[2] = 4;
+		ppp = 0x01;
+	}
+	else if(0x0 != reader->rsa_mod[0])
+	{
+		if(0x0 != PairingECMRotation(reader, er, n))
+		{
+			buf[2] = 2;
+			ppp = 0x03;
+		}
+		else
+		{
+			buf[2] = 0;
+			ppp = 0x02;
+		}
+	}
 	else
-		{ buf[2] = 0; }
+	{
+		buf[2] = 0;
+		ppp = 0x02;
+	}
 
 	memcpy(buf + 3, er->ecm, n);
 	insA2[4] = n + 3;
@@ -263,12 +353,24 @@ static int32_t conax_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, stru
 		if((cta_res[cta_lr - 2] == 0x98) || ((cta_res[cta_lr - 2] == 0x90)))
 		{
 			/*checks if answer is encrypted with RSA algo and decrypts it if needed*/
-			if(0x81 == cta_res[0] && 2 == cta_res[2] >> 5) /*81 XX 5X*/
+			if(0x81 == cta_res[0] && 2 == cta_res[2] >> 5 && 0x03 == ppp) /*81 XX 5X*/
 			{
 				if(0x00 == cta_res[cta_lr - 1])
 					{ rc = RSA_CNX(reader, cta_res, reader->rsa_mod, exp, cta_lr, 64u, 3u); }
 				else
 					{ rc = -4; } /*card has no right to decode this channel*/
+			}
+			else if(0x01 == ppp)
+			{
+				if(0x00 == cta_res[cta_lr - 1])
+				{
+					/*trying to decode using CWPK*/
+					rc = CWPK_CNX(reader, cta_res);		/*enabled when no loging needed*/
+				}
+				else
+				{
+					rc = -4;
+				}
 			}
 
 			if(0 == rc)
@@ -340,6 +442,10 @@ static int32_t conax_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, stru
 
 		case -4:
 			rdr_log(reader, "card has no right to decode this channel");
+			break;
+
+		case -8:
+			rdr_log(reader, "CWPK is faulty");
 			break;
 	}
 

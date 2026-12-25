@@ -39,7 +39,10 @@
 #include <termios.h>
 #include <inttypes.h>
 #include <sys/utsname.h>
+
+#if !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__)
 #include <sys/sysmacros.h>
+#endif
 
 /*
  * The following hack is taken from Linux: include/linux/kconfig.h
@@ -62,6 +65,11 @@
 #if defined(WITH_SSL) && !defined(WITH_LIBCRYPTO)
 # define WITH_LIBCRYPTO 1
 #endif
+
+/* For deprecated but still needed cryptography functions:
+ * 10002 corresponds to OpenSSL version 1.0.2*/
+
+#define OPENSSL_API_COMPAT 10002
 
 #if defined(__CYGWIN__) || defined(__arm__) || defined(__SH4__) || defined(__MIPS__) || defined(__MIPSEL__) || defined(__powerpc__)
 # define CS_LOGFILE "/dev/tty"
@@ -229,7 +237,7 @@
 #endif
 
 // checking if (X) free(X) unneccessary since freeing a null pointer doesnt do anything
-#define NULLFREE(X) {if (X) {void *tmpX=X; X=NULL; free(tmpX); }}
+#define NULLFREE(X) {void *tmpX=X; X=NULL; free(tmpX); }
 
 #ifdef __CYGWIN__
 #define cs_recv(a,b,c,d) cygwin_recv(a,b,c,d)
@@ -363,13 +371,19 @@
 /* ===========================
  *			constants
  * =========================== */
-#define CS_VERSION				"1.20_svn"
-#ifndef CS_SVN_VERSION
-# define CS_SVN_VERSION			"test"
+#define SCM_URL					"https://git.streamboard.info/common/oscam"
+#define WIKI_URL				"https://git.streamboard.info/common/oscam/-/wikis"
+#define BOARD_URL				"https://board.streamboard.tv"
+#ifndef CS_VERSION
+#define CS_VERSION				"2.26.12-12091"
+#endif
+#ifndef CS_GIT_COMMIT
+#define CS_GIT_COMMIT			"a2b4c6d8"
 #endif
 #ifdef CS_CACHEEX
 #ifdef CS_CACHEEX_AIO
-#define CS_AIO_VERSION			CS_SVN_VERSION
+#define CS_AIO_VERSION			CS_VERSION
+#define CS_AIO_VERSION_LEN		32
 #endif
 #endif
 #ifndef CS_TARGET
@@ -396,16 +410,14 @@
 #define CS_ECM_RINGBUFFER_MAX	0x10	// max size for ECM last responsetimes ringbuffer. Keep this set to power of 2 values!
 
 // Support for multiple CWs per channel and other encryption algos
+#if defined(WITH_EMU) && !defined(WITH_EXTENDED_CW)
 #define WITH_EXTENDED_CW		1
+#endif
 
-#if defined(READER_DRE) || defined(READER_DRECAS) || defined(READER_VIACCESS) || defined(WITH_EMU) \
-    || defined(READER_JET) || defined(READER_STREAMGUARD) || defined(READER_TONGFANG)
 #define MAX_ECM_SIZE			1024
 #define MAX_EMM_SIZE			1024
-#else
-#define MAX_ECM_SIZE			596
-#define MAX_EMM_SIZE			512
-#endif
+
+#define MAX_CMD_SIZE 0xff + 5  // maximum value from length byte + command header
 
 #ifdef WITH_EMU
 #define CS_EMMCACHESIZE			1024	// nr of EMMs that EMU reader will cache
@@ -577,9 +589,16 @@ enum {E2_GLOBAL = 0, E2_GROUP, E2_CAID, E2_IDENT, E2_CLASS, E2_CHID, E2_QUEUE, E
 #define MAX_ATR_LEN				33		// max. ATR length
 #define MAX_HIST				15		// max. number of historical characters
 
+#if defined(__SIZEOF_INT128__)
+#define MAX_SIDBITS				128		// max services
+typedef __uint128_t			group_t;
+#define GROUP_BITS				128
+#else
 #define MAX_SIDBITS				64		// max services
-#define SIDTABBITS				uint64_t // 64bit type for services, if a system does not support this type,
-// please use a define and define it as uint32_t / MAX_SIDBITS 32
+typedef uint64_t				group_t;
+#define GROUP_BITS				64
+#endif
+#define SIDTABBITS				group_t // alias for services bitmask type
 
 #define BAN_UNKNOWN				1		// Failban mask for anonymous/ unknown contact
 #define BAN_DISABLED			2		// Failban mask for Disabled user
@@ -622,6 +641,7 @@ enum {E2_GLOBAL = 0, E2_GROUP, E2_CAID, E2_IDENT, E2_CLASS, E2_CHID, E2_QUEUE, E
 #define CW_ALGO_CSA				0
 #define CW_ALGO_DES				1
 #define CW_ALGO_AES128			2
+#define CW_ALGO_CSA_ALT			3
 #define CW_ALGO_MODE_ECB		0
 #define CW_ALGO_MODE_CBC		1
 
@@ -693,6 +713,7 @@ typedef struct cs_mutexlock
 	const char		*name;
 	int8_t			flag;
 	int16_t			writelock, readlock;
+	int16_t			writewait, readwait;
 } CS_MUTEX_LOCK;
 
 #include "oscam-llist.h"
@@ -820,7 +841,7 @@ struct s_ecm
 	uint8_t			ecmd5[CS_ECMSTORESIZE];
 	uint8_t			cw[16];
 	uint16_t		caid;
-	uint64_t		grp;
+	group_t			grp;
 	struct s_reader	*reader;
 	int32_t			rc;
 	time_t			time;
@@ -899,6 +920,7 @@ typedef struct s_entitlement						// contains entitlement Info
 struct s_client;
 struct ecm_request_t;
 struct emm_packet_t;
+struct cmd_packet_t;
 struct s_ecm_answer;
 struct demux_s;
 
@@ -1005,6 +1027,7 @@ struct s_cardsystem
 	int32_t			(*do_ecm)(struct s_reader *, const struct ecm_request_t *, struct s_ecm_answer *);
 	int32_t			(*do_emm_reassembly)(struct s_reader *, struct s_client *, struct emm_packet_t *); // Returns 1/true if the EMM is ready to be written in the card
 	int32_t			(*do_emm)(struct s_reader *, struct emm_packet_t *);
+	int32_t			(*do_rawcmd)(struct s_reader *, struct cmd_packet_t *);
 	void			(*post_process)(struct s_reader *);
 	int32_t			(*get_emm_type)(struct emm_packet_t *, struct s_reader *);
 	int32_t			(*get_emm_filter)(struct s_reader *, struct s_csystem_emm_filter **, uint32_t *);
@@ -1049,7 +1072,7 @@ typedef struct ecm_request_t
 	struct s_ecm_answer *matching_rdr;				// list of matching readers
 	const struct s_reader *fallback;				// fallback is the first fallback reader in the list matching_rdr
 	struct s_client	*client;						// contains pointer to 'c' client while running in 'r' client
-	uint64_t		grp;
+	group_t			grp;
 	int32_t			msgid;							// client pending table index
 	uint8_t			stage;							// processing stage in server module
 	int8_t			rc;
@@ -1143,6 +1166,9 @@ struct s_ecm_answer
 	struct s_ecm_answer *pending;
 	struct s_ecm_answer *pending_next;
 	bool is_pending;
+#ifdef CS_CACHEEX_AIO
+	uint8_t			localgenerated;
+#endif
 };
 
 struct s_acasc_shm
@@ -1221,7 +1247,7 @@ struct s_client
 	uint8_t			c35_sleepsend;
 	int8_t			ncd_keepalive;
 	int8_t			disabled;
-	uint64_t		grp;
+	group_t			grp;
 	int8_t			crypted;
 	int8_t			dup;
 	LLIST			*aureader_list;
@@ -1433,6 +1459,22 @@ struct ecmrl
 };
 #define MAXECMRATELIMIT 20
 
+// maxparallel service tracking
+struct s_parallel_slot
+{
+	uint16_t		srvid;				// service ID
+	struct timeb	last_ecm;			// time of last ECM for this service
+	int32_t			ecm_interval;		// measured interval between ECMs in ms
+	struct s_client	*client;			// client using this slot
+};
+
+// maxparallel blocked client tracking
+struct s_blocked_client
+{
+	struct s_client	*client;			// client pointer
+	uint16_t		srvid;				// blocked service ID
+};
+
 #ifdef MODULE_SERIAL
 struct ecmtw
 {
@@ -1509,9 +1551,9 @@ typedef struct ce_csp_t
 	FTAB			lg_only_in_tab;
 	uint8_t			lg_only_in_aio_only;
 	uint8_t			lg_only_remote_settings;
-	int32_t			feature_bitfield;
+	uint32_t		feature_bitfield;
 	CAIDVALUETAB	cacheex_nopushafter_tab;
-	char			aio_version[12];
+	char			aio_version[CS_AIO_VERSION_LEN];
 #endif
 } CECSP;
 
@@ -1541,6 +1583,13 @@ typedef struct emm_packet_t
 	struct s_client *client;
 } EMM_PACKET;
 
+typedef struct cmd_packet_t
+{
+	uint8_t			cmd[MAX_CMD_SIZE];
+	int16_t			cmdlen;
+	struct s_client *client;
+} CMD_PACKET;
+
 struct s_reader										// contains device info, reader info and card info
 {
 	uint8_t			keepalive;
@@ -1549,17 +1598,18 @@ struct s_reader										// contains device info, reader info and card info
 	int32_t			resetcounter;					// actual count
 	uint32_t		auprovid;						// AU only for this provid
 	int8_t			audisabled;						// exclude reader from auto AU
-	int8_t			needsemmfirst;					// 0: reader descrambles without emm first, 1: reader needs emms before it can descramble
 	struct timeb	emm_last;							// time of last successfully written emm
-	int8_t			smargopatch;
-	int8_t			autospeed;						// 1 clockspeed set according to atr f max
 	struct s_client	*client;						// pointer to 'r'client this reader is running in
+	struct s_client	*cleanup_client;				// client owning reader teardown until free_client() completes
+	uint64_t		cleanup_id;						// unique monotonic reader instance id for deferred/async restarts
+	bool			cleanup_retiring;				// reader is being deleted or reloaded; block new client starts
+	bool			cleanup_restart_on_done;		// restart reader once delayed cleanup completes (reload rollback)
 	LLIST			*ll_entitlements;				// entitlements
 	int8_t			enable;
 	int8_t			active;
 	int8_t			dropbadcws;						// Schlocke: 1=drops cw if checksum is wrong. 0=fix checksum (default)
 	int8_t			disablecrccws;					// 1=disable cw checksum test. 0=enable checksum check
-	uint64_t		grp;
+	group_t			grp;
 	int8_t			fallback;
 	FTAB			fallback_percaid;
 	FTAB			localcards;
@@ -1567,30 +1617,44 @@ struct s_reader										// contains device info, reader info and card info
 #ifdef READER_CRYPTOWORKS
 	int8_t			needsglobalfirst;				// 0:Write one Global EMM for SHARED EMM disabled 1:Write one Global EMM for SHARED EMM enabled
 #endif
-#if defined(READER_NAGRA_MERLIN) || defined(READER_NAGRA)
-	uint8_t			nuid[4];
-	uint8_t			nuid_length;
-	uint8_t			cwekey[16];
-	uint8_t			cwekey_length;
+#if defined(READER_NAGRA)
+	uint8_t			cak63nuid[4];
+	uint8_t			cak63nuid_length;
+	uint8_t			cak63cwekey[16];
+	uint8_t			cak63cwekey_length;
 #endif
 #ifdef READER_NAGRA_MERLIN
-	uint8_t			irdid[4];
-	uint8_t			irdid_length;
-	uint8_t			public_exponent[3];
-	uint8_t			public_exponent_length;
 	uint8_t			mod1[112];
 	uint8_t			mod1_length;
+	uint8_t			cmd0eprov[2];
+	uint8_t			cmd0eprov_length;
+	uint8_t			mod2[112];
+	uint8_t			mod2_length;
+	uint8_t			tmprsa[112];
 	uint8_t			data50[80];
 	uint8_t			data50_length;
 	uint8_t			mod50[80];
 	uint8_t			mod50_length;
+	uint8_t			key3588[136];
+	uint8_t			key3588_length;
 	uint8_t			key60[96];
-	uint8_t			key60_length;
 	uint8_t			exp60[96];
-	uint8_t			exp60_length;
+	uint8_t			key68[104];
+	uint8_t			exp68[104];
+	uint8_t			key3des[16];
+	uint8_t			klucz68[24];
+	uint8_t			pairtype;
+	uint8_t			hasunique;
+	uint8_t			key3460[96];
+	uint8_t			key3460_length;
+	uint8_t			key3310[16];
+	uint8_t			key3310_length;
+	uint8_t			cwekey[17][16];
+	uint8_t			cwekey_length[17];
+	uint8_t			idird[4];
+	uint8_t			idird_length;
 	uint8_t			kdt05_00[216];
 	uint8_t			kdt05_10[208];
-	uint8_t			cardid[8];
 	uint8_t			edata[255];
 	uint8_t			dt5num;
 	uint8_t			out[255];
@@ -1598,7 +1662,12 @@ struct s_reader										// contains device info, reader info and card info
 	uint8_t			block3[8];
 	uint8_t			v[8];
 	uint8_t			iout[8];
+	uint32_t		dword_83DBC;
 	uint8_t			data2[4];
+	uint8_t			ecmheader[4];
+	uint8_t			timestmp1[4];
+	uint8_t			timestmp2[4];
+	uint8_t			cak7expo[0x11];
 	uint8_t			data[0x80];
 	uint8_t			step1[0x60];
 	uint8_t			step2[0x68];
@@ -1607,22 +1676,37 @@ struct s_reader										// contains device info, reader info and card info
 	uint8_t			result[104];
 	uint8_t			stillencrypted[0x50];
 	uint8_t			resultrsa[0x50];
-	uint32_t		cak7_restart;
 	uint32_t		cak7_seq;
+	uint32_t		needrestart;
+	uint8_t			otpcsc[2];
+	uint8_t			otpcsc_length;
+	uint8_t			otacsc[2];
+	uint8_t			otacsc_length;
+	uint8_t			forcepair[1];
+	uint8_t			forcepair_length;
 	uint8_t			cak7_camstate;
 	uint8_t			cak7_aes_key[32];
 	uint8_t			cak7_aes_iv[16];
+	int8_t			forcecwswap;
+	int8_t			evensa;
+	int8_t			forceemmg;
+	int8_t			cwpkota;
+	int8_t			headermode;
 	struct timeb	last_refresh;
+#endif
+#if defined(READER_DGCRYPT) || defined(READER_NAGRA_MERLIN)
+	uint8_t			cardid[8];
 #endif
 #ifdef CS_CACHEEX
 	CECSP			cacheex;						// CacheEx Settings
 #endif
 	int32_t			typ;
 	char			label[64];
-#ifdef WEBIF
+#if defined(WEBIF) || defined(MODULE_GBOX)
 	char			*description;
 #endif
 	char			device[128];
+#ifdef WITH_CARDREADER
 	uint16_t		slot;							// in case of multiple slots like sc8in1; first slot = 1
 	int32_t			handle;							// device handle
 	int64_t			handle_nr;						// device handle_nr for mutiple readers same driver
@@ -1631,6 +1715,7 @@ struct s_reader										// contains device info, reader info and card info
 	int32_t			mhz;							// actual clock rate of reader in 10khz steps
 	int32_t			cardmhz;						// standard clock speed your card should have in 10khz steps; normally 357 but for Irdeto cards 600
 	int32_t			divider;						// PLL divider for internal readers
+#endif
 	int32_t			r_port;
 	char			r_usr[64];
 	char			r_pwd[64];
@@ -1638,8 +1723,14 @@ struct s_reader										// contains device info, reader info and card info
 	CAIDTAB			ctab;
 	uint32_t		boxid;
 #ifdef READER_TONGFANG
-	uint32_t		tongfang3_calibsn;
+	uint32_t		tongfang_version;
 	uint8_t			tongfang3_commkey[8];
+	uint32_t		tongfang3_calibsn;
+	uint32_t		tongfang_boxid;
+	uint8_t			tongfang3_deskey[8];
+	uint8_t			tongfang3_deskey_length;
+	uint8_t			stbid[8];
+	uint8_t			stbid_length;
 #endif
 #ifdef READER_JET
 	uint8_t			jet_vendor_key[32];
@@ -1654,29 +1745,65 @@ struct s_reader										// contains device info, reader info and card info
 #if defined(READER_STREAMGUARD) || defined(READER_TONGFANG) || defined(READER_JET)
 	uint32_t		cas_version;					// cas version, used by tongfang,jet and streamguard. manual set for streamguard.
 #endif
+#ifdef READER_NAGRA_MERLIN
+	int8_t			cak7_mode;
+	uint8_t			cak7type;
+	uint8_t			cwpkcaid[2];
+	uint8_t			cwpkcaid_length;
+	uint8_t			nuid[4];
+	uint8_t			nuid_length;
+#endif
+#ifdef READER_NAGRA
 	int8_t			nagra_read;						// read nagra ncmed records: 0 Disabled (default), 1 read all records, 2 read valid records only
 	int8_t			detect_seca_nagra_tunneled_card;
+#endif
+#ifdef READER_IRDETO
 	int8_t			force_irdeto;
+#endif
+#ifdef WITH_CARDREADER
 	uint8_t			boxkey[32];						// n3 boxkey 8 bytes, seca sessionkey 16 bytes, viaccess camid 4 bytes
 	uint8_t			boxkey_length;
 	uint8_t			rsa_mod[120];					// rsa modulus for nagra cards.
 	uint8_t			rsa_mod_length;
+	uint8_t			cwpk_mod[16];					// cwpk modulus for conax cards.
+	uint8_t			cwpk_mod_length;
 	uint8_t			des_key[128];					// 3des key for Viaccess 16 bytes, des key for Dre 128 bytes
 	uint8_t			des_key_length;
-	uint8_t			atr[64];
+#endif
 	uint8_t			card_atr[64];					// ATR readed from card
 	int8_t			card_atr_length;				// length of ATR
-	int8_t			seca_nagra_card;				// seca nagra card
+#ifdef WITH_CARDREADER
+	uint8_t			atr[64];
 	int32_t			atrlen;
+	int8_t			seca_nagra_card;				// seca nagra card
+#endif
 	SIDTABS			sidtabs;
 	SIDTABS			lb_sidtabs;
 	uint8_t			hexserial[8];
 	int32_t			nprov;
 	uint8_t			prid[CS_MAXPROV][8];
 	uint8_t			sa[CS_MAXPROV][4];				// viaccess & seca
+#if defined(READER_NAGRA) || defined(READER_NAGRA_MERLIN)
+	int32_t			nsa;
+	int32_t			nemm82u;
+	int32_t			nemm84;
+	int32_t			nemm84s;
+	int32_t			nemm83u;
+	int32_t			nemm83s;
+	int32_t			nemm87;
+	uint8_t			emm82u[CS_MAXPROV][7];
+	uint8_t			emm84[CS_MAXPROV][3];
+	uint8_t			emm84s[CS_MAXPROV][6];
+	uint8_t			emm83;
+	uint8_t			emm83u[CS_MAXPROV][6];
+	uint8_t			emm83s[CS_MAXPROV][6];
+	uint8_t			emm87[CS_MAXPROV][6];
+	uint8_t			emm82;
+#endif
 	uint8_t			read_old_classes;				// viaccess
 	uint8_t			maturity;						// viaccess & seca maturity level
 	uint16_t		caid;
+	uint16_t		cak7_emm_caid;
 	uint16_t		b_nano;
 	uint16_t		s_nano;
 	int8_t			ecmcommand;						// used for filtering nagra bad ecm commands
@@ -1691,7 +1818,10 @@ struct s_reader										// contains device info, reader info and card info
 	int16_t			rewritemm;
 	int16_t			deviceemm;						// catch device specific emms (so far only used for viaccess)
 	int8_t			card_status;
+#ifdef WITH_CARDREADER
 	int8_t			deprecated;						// if 0 ATR obeyed, if 1 default speed (9600) is chosen; for devices that cannot switch baudrate
+#endif
+	int8_t			resetalways;					// send reset after each commands (for pscs)
 	struct			s_module ph;
 	const struct s_cardreader *crdr;
 	void			*crdr_data;						// Private card reader data
@@ -1705,7 +1835,6 @@ struct s_reader										// contains device info, reader info and card info
 	int8_t			ncd_disable_server_filt;
 	int8_t			ncd_proto;
 	int8_t			currenthops;					// number of hops (cccam & gbox)
-	int8_t			sh4_stb;						// to set sh4 type box used to identify sci type.
 #ifdef MODULE_CCCAM
 	char			cc_version[7];					// cccam version
 	char			cc_build[7];					// cccam build number
@@ -1723,7 +1852,8 @@ struct s_reader										// contains device info, reader info and card info
 	int32_t			tcp_ito;						// inactivity timeout
 	int32_t			tcp_rto;						// reconnect timeout
 	int32_t			tcp_reconnect_delay;			// max tcp connection block delay
-
+	uint8_t			ipv4force;
+	uint8_t			ipv6_connect_failed;
 	struct timeb	tcp_block_connect_till;			// time tcp connect ist blocked
 	int32_t			tcp_block_delay;				// incrementing block time
 	time_t			last_g;							// get (if last_s-last_g>tcp_rto - reconnect )
@@ -1756,12 +1886,12 @@ struct s_reader										// contains device info, reader info and card info
 #ifdef WITH_AZBOX
 	int32_t			azbox_mode;
 #endif
+#ifdef WITH_CARDREADER
 	int32_t			use_gpio;						// Should this reader use GPIO functions
 	int				gpio_outen;						// fd of opened /dev/gpio/outen
 	int				gpio_out;						// fd of opened /dev/gpio/out
 	int				gpio_in;						// fd of opened /dev/gpio/in
 	uint32_t		gpio;							// gpio addr
-#ifdef WITH_CARDREADER
 	// variables from icc_async.h start
 	int32_t			convention;						// Convention of this ICC
 	uint8_t			protocol_type;					// Type of protocol
@@ -1787,6 +1917,7 @@ struct s_reader										// contains device info, reader info and card info
 #endif
 	uint8_t			rom[15];
 	uint8_t			irdId[4];
+#ifdef READER_VIDEOGUARD
 	uint8_t			payload4C[15];
 	uint16_t		VgCredit;
 	uint16_t		VgPin;
@@ -1794,6 +1925,11 @@ struct s_reader										// contains device info, reader info and card info
 	uint8_t			VgCountryC[3];
 	uint8_t			VgRegionC[8];
 	uint8_t			VgLastPayload[6];
+	int32_t			card_startdate_basemonth;
+	int32_t			card_startdate_baseyear;
+	int32_t			card_expiredate_basemonth;
+	int32_t			card_expiredate_baseyear;
+#endif
 #ifdef WITH_LB
 	int32_t			lb_weight;						// loadbalance weight factor, if unset, weight=100. The higher the value, the higher the usage-possibility
 	int8_t			lb_force_fallback;				// force this reader as fallback if fallback or fallback_percaid paramters set
@@ -1805,9 +1941,6 @@ struct s_reader										// contains device info, reader info and card info
 	CS_MUTEX_LOCK	lb_stat_lock;
 	int32_t			lb_stat_busy;					// do not add while saving
 #endif
-
-	AES_ENTRY		*aes_list;						// multi AES linked list
-	int8_t			ndsversion;						// 0 auto (default), 1 NDS1, 12 NDS1+, 2 NDS2
 	time_t			card_valid_to;
 	// ratelimit
 	int32_t			ratelimitecm;
@@ -1840,21 +1973,40 @@ struct s_reader										// contains device info, reader info and card info
 	float			ecmshealthnok;
 	float			ecmshealthtout;
 	int32_t			cooldown[2];
+	int32_t			maxparallel;						// max parallel active services, 0 = unlimited (default)
+	float			parallelfactor;						// zapping tolerance multiplier (default: 2.0)
+	int32_t			paralleltimeout;					// timeout buffer in ms after expected ECM (default: 1000)
+	struct s_parallel_slot	*parallel_slots;			// regular service tracking (size: parallel_slots_size)
+	struct s_parallel_slot	*parallel_slots_prov;		// pending service tracking (size: parallel_slots_prov_size)
+	int32_t			parallel_slots_size;				// allocated entries in parallel_slots
+	int32_t			parallel_slots_prov_size;			// allocated entries in parallel_slots_prov
+	LLIST			*blocked_services;					// list of s_blocked_client for dropped services
+	CS_MUTEX_LOCK	parallel_lock;						// lock for parallel_slots access
+	int8_t			parallel_full;						// flag: 1 if reader is at capacity limit
 	int8_t			cooldownstate;
 	struct timeb	cooldowntime;
 	struct ecmrl	rlecmh[MAXECMRATELIMIT];
+#ifdef READER_VIDEOGUARD
+	int8_t			ndsversion;						// 0 auto (default), 1 NDS1, 12 NDS1+, 2 NDS2
 	int8_t			fix_07;
 	int8_t			fix_9993;
 	int8_t			readtiers;						// method to get videoguard tiers
 	uint8_t			ins7E[0x1A + 1];
 	uint8_t			ins7E11[0x01 + 1];
+	uint8_t			ins42[0x25 + 1];
 	uint8_t			ins2e06[0x04 + 1];
-	int8_t			ins7e11_fast_reset;
 	uint8_t			k1_generic[0x10 + 1];			// k1 for generic pairing mode
 	uint8_t			k1_unique[0x10 + 1];			// k1 for unique pairing mode
+#endif
+#ifdef WITH_CARDREADER
+	int8_t			smargopatch;
+	int8_t			autospeed;						// 1 clockspeed set according to atr f max
+	int8_t			ins7e11_fast_reset;
 	uint8_t			sc8in1_dtrrts_patch;			// fix for kernel commit 6a1a82df91fa0eb1cc76069a9efe5714d087eccd
+#endif
 
 #ifdef READER_VIACCESS
+	AES_ENTRY		*aes_list;						// multi AES linked list
 	uint8_t			initCA28;						// To set when CA28 succeed
 	uint32_t		key_schedule1[32];
 	uint32_t		key_schedule2[32];
@@ -1896,7 +2048,9 @@ struct s_reader										// contains device info, reader info and card info
 	int8_t			emu_datecodedenabled;			// date-coded keys for BISS
 	LLIST			*ll_biss2_rsa_keys;				// BISS2 RSA keys - Read from external PEM files
 #endif
+#ifdef READER_CONAX
 	uint8_t			cnxlastecm;						// == 0 - last ecm has not been paired ecm, > 0 last ecm has been paired ecm
+#endif
 	LLIST			*emmstat;						// emm stats
 	CS_MUTEX_LOCK	emmstat_lock;
 	struct s_reader	*next;
@@ -1931,7 +2085,7 @@ struct s_auth
 	int8_t			autoau;
 	uint8_t			emm_reassembly;					// 0 = OFF; 1 = OFF / DVBAPI = ON; 2 = ON (default)
 	int8_t			monlvl;
-	uint64_t		grp;
+	group_t			grp;
 	int32_t			tosleep;
 	int32_t			umaxidle;
 	CAIDTAB			ctab;
@@ -2142,6 +2296,9 @@ struct s_config
 	char			*mailfile;
 	int8_t			disablecrccws;					// 1=disable cw checksum test. 0=enable checksum check
 	FTAB			disablecrccws_only_for;			// ignore checksum for selected caid provid
+#ifdef CS_CACHEEX_AIO
+	uint8_t			cacheex_srcname_webif;			// show cacheex-srcname not cache3 in log
+#endif
 	uint8_t			logtostdout;
 	uint8_t			logtosyslog;
 	int8_t			logduplicatelines;
@@ -2183,6 +2340,7 @@ struct s_config
 	char			*http_extern_jquery;
 #endif
 	int32_t			http_refresh;
+	int32_t			http_max_request_size;
 	int32_t			poll_refresh;
 	int8_t			http_hide_idle_clients;
 	char			*http_hide_type;
@@ -2201,6 +2359,7 @@ struct s_config
 	uint8_t			http_dyndns[MAX_HTTP_DYNDNS][64];
 	int8_t			http_use_ssl;
 	int8_t			https_force_secure_mode;
+	int8_t			https_auto_create_cert;
 	char			*http_cert;
 	char			*http_help_lang;
 	char			*http_locale;
@@ -2211,7 +2370,7 @@ struct s_config
 #endif
 	int8_t			http_full_cfg;
 	int8_t			http_overwrite_bak_file;
-	int32_t			http_utf8;
+
 	int32_t			failbantime;
 	int32_t			failbancount;
 	LLIST			*v_list;						// Failban list
@@ -2335,7 +2494,6 @@ struct s_config
 	int32_t			lb_auto_timeout_p;				// percent added to avg time as timeout time
 	int32_t			lb_auto_timeout_t;				// minimal time added to avg time as timeout time
 #endif
-	int32_t			resolve_gethostbyname;
 	int8_t			double_check;					// schlocke: Double checks each ecm+dcw from two (or more) readers
 	FTAB			double_check_caid;				// do not store loadbalancer stats with providers for this caid
 
@@ -2347,6 +2505,7 @@ struct s_config
 	int8_t			dvbapi_pmtmode;
 	int8_t			dvbapi_requestmode;
 	int32_t			dvbapi_listenport;				// TCP port to listen instead of camd.socket (network mode, default=0 -> disabled)
+	IN_ADDR_T		dvbapi_srvip;
 	SIDTABS			dvbapi_sidtabs;
 	int32_t			dvbapi_delayer;					// delayer ms, minimum time to write cw
 	int8_t			dvbapi_ecminfo_file;			// Enable or disable ecm.info file creation
@@ -2354,6 +2513,9 @@ struct s_config
 	int8_t			dvbapi_read_sdt;
 	int8_t			dvbapi_write_sdt_prov;
 	int8_t			dvbapi_extended_cw_api;
+#ifdef MODULE_STREAMRELAY
+	int8_t			dvbapi_demuxer_fix;
+#endif
 #endif
 
 #ifdef CS_ANTICASC
@@ -2413,6 +2575,29 @@ struct s_config
 	int8_t			emu_stream_emm_enabled;
 	CAIDTAB			emu_stream_relay_ctab;			// use the stream server for these caids
 #endif
+#ifdef MODULE_STREAMRELAY
+	int8_t			stream_relay_enabled;
+	int32_t			stream_relay_port;
+	char			*stream_relay_user;
+	CAIDTAB			stream_relay_ctab;			// use the stream server for these caids
+	char			*stream_source_host;
+	int8_t			stream_client_source_host;
+	int32_t			stream_source_port;
+	char			*stream_source_auth_user;
+	char			*stream_source_auth_password;
+	uint32_t		stream_relay_buffer_time;
+	int8_t			stream_relay_reconnect_count;
+	int8_t			stream_display_client;
+	int8_t			stream_reuse_client;
+#ifdef WEBIF
+	int8_t			stream_hide_client;
+#endif
+#ifdef WITH_NEUTRINO
+#define DEFAULT_STREAM_SOURCE_PORT 31339 //Neutrino
+#else
+#define DEFAULT_STREAM_SOURCE_PORT 8001 //Enigma2
+#endif
+#endif
 
 	int32_t			max_cache_time;					// seconds ecms are stored in ecmcwcache
 	int32_t			max_hitcache_time;				// seconds hits are stored in cspec_hitcache (to detect dyn wait_time)
@@ -2448,7 +2633,7 @@ struct s_config
 #ifdef CS_CACHEEX_AIO
 	CAIDVALUETAB	cacheex_nopushafter_tab;
 	uint8_t			waittime_block_start;
-	uint16_t		waittime_block_time;
+	int32_t			waittime_block_time;
 #endif
 	CECSP			csp;							// CSP Settings
 	uint8_t			cacheex_enable_stats;			// enable stats
@@ -2465,7 +2650,7 @@ struct s_config
 	uint8_t			cacheex_lg_only_in_aio_only;
 	CECSPVALUETAB	cacheex_filter_caidtab;
 	CECSPVALUETAB	cacheex_filter_caidtab_aio;
-	uint64_t		cacheex_push_lg_groups;
+	group_t			cacheex_push_lg_groups;
 #endif
 #endif
 
@@ -2616,6 +2801,16 @@ static inline bool caid_is_dre(uint16_t caid) { return caid == 0x4AE0 || caid ==
 static inline bool caid_is_streamguard(uint16_t caid) { return caid == 0x4AD2 || caid == 0x4AD3; }
 static inline bool caid_is_dvn(uint16_t caid) { return caid == 0x4A30; }
 static inline bool caid_is_tongfang(uint16_t caid) { return (caid == 0x4A02) || (caid >= 0x4B00 && caid <= 0x4BFF); }
+#if defined(WITH_EXTENDED_CW) || defined(MODULE_STREAMRELAY)
+static inline bool select_csa_alt(const ECM_REQUEST *er) {
+	return (caid_is_videoguard(er->caid) && er->ecm[4] != 0 && (er->ecm[2] - er->ecm[4]) == 4);
+}
+#endif
+#ifdef MODULE_STREAMRELAY
+static inline uint8_t get_ecm_mode(const ECM_REQUEST *er) {
+	return (caid_is_videoguard(er->caid) && er->ecmlen >= 4) ? (er->ecm[er->ecmlen - 1] & 0x0F) : 0;
+}
+#endif
 const char *get_cardsystem_desc_by_caid(uint16_t caid);
 
 #ifdef WITH_EMU

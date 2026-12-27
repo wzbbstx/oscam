@@ -1,0 +1,333 @@
+name: Build OSCam (multi-platform)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "构建完成后发布到 GitHub Releases"
+        type: boolean
+        default: true
+  push:
+    branches: [master, main]
+    paths:
+      - ".github/workflows/build-oscam.yml"
+  schedule:
+    # 每周一 02:00 (北京时间) 自动跑一次，检查上游新提交能否编译通过
+    - cron: "0 18 * * 0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: oscam-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  OPENSSL_VERSION: "3.5.5"
+  ZIG_VERSION: "0.17.1"
+  NDK_VERSION: "r27c"
+  NDK_API: "21"
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    env:
+      TRIPLE: ${{ matrix.triple }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64,      triple: x86_64-linux-musl,      ossl: linux-x86_64 }
+          - { name: i686,        triple: x86-linux-musl,         ossl: linux-x86 }
+          - { name: aarch64,     triple: aarch64-linux-musl,     ossl: linux-aarch64 }
+          - { name: armv7,       triple: arm-linux-musleabihf,   ossl: linux-armv4 }
+          - { name: armel,       triple: arm-linux-musleabi,     ossl: linux-armv4 }
+          - { name: mipsel,      triple: mipsel-linux-musleabi,  ossl: linux-mips32 }
+          - { name: mips,        triple: mips-linux-musleabi,    ossl: linux-mips32 }
+          - { name: mips64el,    triple: mips64el-linux-muslabi64, ossl: linux64-mips64 }
+          - { name: powerpc,     triple: powerpc-linux-musleabi, ossl: linux-ppc }
+          - { name: riscv64,     triple: riscv64-linux-musl,     ossl: linux64-riscv64 }
+          - { name: loongarch64, triple: loongarch64-linux-musl, ossl: linux64-loongarch64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install zig compiler
+        run: |
+          python3 -m pip install --upgrade pip >/dev/null
+          python3 -m pip install "ziglang==${ZIG_VERSION}"
+          ZIG_DIR="$(python3 -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')"
+          echo "ZIG=${ZIG_DIR}/zig" >> "$GITHUB_ENV"
+          echo "${ZIG_DIR}" >> "$GITHUB_PATH"
+          "${ZIG_DIR}/zig" version
+
+      - name: Prepare toolchain wrapper
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          cat > "$RUNNER_TEMP/zig-cc" <<'EOF'
+          #!/bin/sh
+          exec "$ZIG" cc -target "$TRIPLE" "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/zig-cc"
+          "$RUNNER_TEMP/zig-cc" -dumpmachine
+
+      - name: Cache OpenSSL source
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/openssl-src
+          key: openssl-src-${{ env.OPENSSL_VERSION }}
+
+      - name: Build OpenSSL (static, ${{ matrix.ossl }})
+        run: |
+          OSSL_ROOT="${RUNNER_TEMP}/openssl"
+          mkdir -p "$OSSL_ROOT"
+          if [ ! -d "$HOME/.cache/openssl-src/openssl-${OPENSSL_VERSION}" ]; then
+            mkdir -p "$HOME/.cache/openssl-src"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/openssl.tar.gz" \
+              "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+            tar xzf "$RUNNER_TEMP/openssl.tar.gz" -C "$HOME/.cache/openssl-src"
+          fi
+          cp -a "$HOME/.cache/openssl-src/openssl-${OPENSSL_VERSION}/." "$OSSL_ROOT/"
+          cd "$OSSL_ROOT"
+          ./Configure ${{ matrix.ossl }} \
+            no-shared no-tests no-docs no-apps no-async \
+            -DBROKEN_CLANG_ATOMICS \
+            CC="$RUNNER_TEMP/zig-cc" AR="zig ar"
+          make -j"$(nproc)" build_libs
+          ls -lh libssl.a libcrypto.a
+
+      - name: Build OSCam (static, with OpenSSL + emu + WebIf)
+        run: |
+          # 内嵌 SoftCam.Key：仓库根目录有该文件就用它，没有就内嵌空文件
+          touch SoftCam.Key
+          cat > "$RUNNER_TEMP/softcam_key.S" <<'EOF'
+              .section .rodata
+              .balign 8
+              .global _binary_SoftCam_Key_start
+              .global _binary_SoftCam_Key_end
+          _binary_SoftCam_Key_start:
+              .incbin "SoftCam.Key"
+          _binary_SoftCam_Key_end:
+          EOF
+          "$ZIG" cc -target "$TRIPLE" -c "$RUNNER_TEMP/softcam_key.S" -o "$RUNNER_TEMP/softcam_key.o"
+
+          OSSL_ROOT="${RUNNER_TEMP}/openssl"
+          make -j"$(nproc)" \
+            BUILD_DIR="$RUNNER_TEMP/obj" \
+            CC="$RUNNER_TEMP/zig-cc" \
+            STRIP=true \
+            EXTRA_FLAGS="-static -s" \
+            EXTRA_CFLAGS="-Wno-error=date-time" \
+            EXTRA_LIBS="$RUNNER_TEMP/softcam_key.o" \
+            SOFTCAM_LDFLAGS= \
+            USE_SSL=1 \
+            SSL_LIB="$OSSL_ROOT/libssl.a" \
+            LIBCRYPTO_LIB="$OSSL_ROOT/libcrypto.a" \
+            SSL_CFLAGS="-DWITH_SSL=1 -DWITH_LIBCRYPTO=1 -I$OSSL_ROOT/include"
+
+      - name: Collect binary
+        run: |
+          VER="$(./config.sh --oscam-version)"
+          BIN="$(find Distribution -maxdepth 1 -type f -name 'oscam-*' ! -name '*.debug' | head -n 1)"
+          test -n "$BIN"
+          file "$BIN"
+          mkdir -p dist
+          cp "$BIN" "dist/oscam-${VER}-linux-${{ matrix.name }}-musl-ssl"
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oscam-linux-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Android ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: arm64-v8a,   clang_prefix: aarch64-linux-android,     ossl: android-arm64 }
+          - { name: armeabi-v7a, clang_prefix: armv7a-linux-androideabi, ossl: android-arm }
+          - { name: x86_64,      clang_prefix: x86_64-linux-android,     ossl: android-x86_64 }
+          - { name: x86,         clang_prefix: i686-linux-android,       ossl: android-x86 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Android NDK
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/android-ndk
+          key: android-ndk-${{ env.NDK_VERSION }}-linux
+
+      - name: Install Android NDK ${{ env.NDK_VERSION }}
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ndk.zip" \
+            "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          mkdir -p "$HOME/android-ndk"
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/android-ndk-${NDK_VERSION}"/* "$HOME/android-ndk/"
+
+      - name: Set up NDK toolchain paths
+        run: |
+          NDK="$HOME/android-ndk"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+          echo "TC=$TC" >> "$GITHUB_ENV"
+          echo "CC=$TC/${{ matrix.clang_prefix }}${NDK_API}-clang" >> "$GITHUB_ENV"
+          echo "AR=$TC/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB=$TC/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "STRIP=$TC/llvm-strip" >> "$GITHUB_ENV"
+          echo "$TC" >> "$GITHUB_PATH"
+
+      - name: Cache OpenSSL source
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/openssl-src
+          key: openssl-src-${{ env.OPENSSL_VERSION }}
+
+      - name: Build OpenSSL (static, ${{ matrix.ossl }})
+        run: |
+          OSSL_ROOT="${RUNNER_TEMP}/openssl"
+          mkdir -p "$OSSL_ROOT"
+          if [ ! -d "$HOME/.cache/openssl-src/openssl-${OPENSSL_VERSION}" ]; then
+            mkdir -p "$HOME/.cache/openssl-src"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/openssl.tar.gz" \
+              "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+            tar xzf "$RUNNER_TEMP/openssl.tar.gz" -C "$HOME/.cache/openssl-src"
+          fi
+          cp -a "$HOME/.cache/openssl-src/openssl-${OPENSSL_VERSION}/." "$OSSL_ROOT/"
+          cd "$OSSL_ROOT"
+          ./Configure ${{ matrix.ossl }} \
+            no-shared no-tests no-docs no-apps no-async \
+            -D__ANDROID_API__=${NDK_API}
+          make -j"$(nproc)" build_libs
+          ls -lh libssl.a libcrypto.a
+
+      - name: Build OSCam (Android, with OpenSSL + emu + WebIf)
+        run: |
+          OSSL_ROOT="${RUNNER_TEMP}/openssl"
+          make -j"$(nproc)" \
+            BUILD_DIR="$RUNNER_TEMP/obj" \
+            CC="$CC" STRIP="$STRIP" \
+            ANDROID_NDK=1 LIB_PTHREAD= \
+            EXTRA_CFLAGS="-Wno-error=date-time" \
+            USE_SSL=1 \
+            SSL_LIB="$OSSL_ROOT/libssl.a" \
+            LIBCRYPTO_LIB="$OSSL_ROOT/libcrypto.a" \
+            SSL_CFLAGS="-DWITH_SSL=1 -DWITH_LIBCRYPTO=1 -I$OSSL_ROOT/include"
+
+      - name: Collect binary
+        run: |
+          VER="$(./config.sh --oscam-version)"
+          BIN="$(find Distribution -maxdepth 1 -type f -name 'oscam-*' ! -name '*.debug' | head -n 1)"
+          test -n "$BIN"
+          file "$BIN"
+          mkdir -p dist
+          cp "$BIN" "dist/oscam-${VER}-android-${{ matrix.name }}-p${NDK_API}"
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oscam-android-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Package & Release
+    runs-on: ubuntu-latest
+    needs: [linux, android]
+    if: ${{ !cancelled() && (needs.linux.result == 'success' || needs.android.result == 'success') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: oscam-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate README & checksums
+        run: |
+          VER="$(./config.sh --oscam-version)"
+          SHA="$(./config.sh --oscam-commit)"
+          TODAY="$(date -u +%Y%m%d)"
+          cat > dist/README.txt <<EOF
+          OSCam ${VER} (commit ${SHA}) 多平台云构建
+          构建时间(UTC): $(date -u '+%Y-%m-%d %H:%M')
+          OpenSSL: ${OPENSSL_VERSION} (静态链接) / WebIf + emu(SoftCam.Key) 已启用
+
+          == 文件说明 ==
+          oscam-${VER}-linux-<arch>-musl-ssl       Linux musl 静态单文件，零依赖
+          oscam-${VER}-android-<abi>-p${NDK_API}          Android 动态链接二进制 (API ${NDK_API}+)
+
+          == Linux 架构对照 ==
+          x86_64      : 软路由 x86_64(OpenWrt/ImmortalWrt/iStoreOS)、群晖、Ubuntu/Debian/CentOS PC
+          i686        : 32 位 x86 老电脑/虚拟机
+          aarch64     : RK3568/R66S/树莓派 4/5/斐讯 N1/外贸 TV Box(arm64)、OpenWrt aarch64
+          armv7       : 32 位 ARM 盒子/树莓派 2/3(32 位)、OpenWrt arm_cortex-a7/a9
+          armel       : ARMv5/ARMv6 老设备、OpenWrt arm_xscale/arm_arm926ej-s
+          mipsel      : MT7620/MT7621/MT7628/RT305x 等小端 MIPS 路由 (OpenWrt mipsel_24kc)
+          mips        : AR71xx/AR9xxx 等大端 MIPS 路由 (OpenWrt mips_24kc)
+          mips64el    : 小端 MIPS64 设备
+          powerpc     : PowerPC 设备
+          riscv64     : RISC-V 64 (K1、Milk-V 等)、OpenWrt riscv64
+          loongarch64 : 龙芯 3A5000/3A6000/3C5000 等 LoongArch 设备
+
+          == Android ABI 对照 ==
+          arm64-v8a   : 绝大多数现代 Android 手机/盒子 (64 位)
+          armeabi-v7a : 32 位 ARM Android 设备
+          x86_64 / x86: 模拟器、ChromeOS、x86 平板
+
+          == 使用 ==
+          chmod +x oscam-... && ./oscam-... -c /path/to/config -d
+          WebIf 默认端口 8888 (见 oscam.conf 的 [webif])；-b 后台运行，-h 查看帮助。
+          默认配置目录为 /usr/local/etc，建议始终用 -c 指定自己的配置目录。
+          OpenWrt 路由可放 /usr/bin/oscam 或 /opt/oscam，开机脚本自行配置。
+          Android 可用 adb push 到 /data/local/tmp 后 chmod +x 运行 (Termux 同理)。
+
+          == 说明 ==
+          1) 所有二进制均内置静态 OpenSSL，无需系统 openssl 库；未编译 libusb / PCSC 支持，
+             支持内置串口/读卡器类型 (Phoenix、Smargo、SC8in1 等)，如需 USB CCID 智能卡读卡器请自行编译或反馈。
+          2) 静态版会内嵌编译时仓库根目录的 SoftCam.Key (没有则内嵌空文件)；
+             运行时仍会读取配置目录下的 SoftCam.Key，可直接放置自己的密钥文件。
+          3) 校验: sha256sum -c SHA256SUMS
+          EOF
+          (cd dist && sha256sum oscam-* > SHA256SUMS)
+          ls -lh dist
+
+      - name: Upload combined artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oscam-all
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.release) || github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="$(./config.sh --oscam-version)"
+          TODAY="$(date -u +%Y%m%d)"
+          TAG="oscam-build-${TODAY}-${GITHUB_RUN_NUMBER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "OSCam ${VER} 多平台构建 (${TODAY})" \
+              --notes-file dist/README.txt
+          fi

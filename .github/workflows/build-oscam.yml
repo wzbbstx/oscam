@@ -159,7 +159,7 @@ jobs:
       matrix:
         include:
           - { name: x86_64,      triple: x86_64-linux-gnu,        ossl: linux-x86_64 }
-          - { name: i686,        triple: i686-linux-gnu,          ossl: linux-x86 }
+          - { name: i686,        triple: x86-linux-gnu,           ossl: linux-x86 }
           - { name: aarch64,     triple: aarch64-linux-gnu,       ossl: linux-aarch64 }
           - { name: armv7,       triple: arm-linux-gnueabihf,     ossl: linux-armv4 }
           - { name: armel,       triple: arm-linux-gnueabi,       ossl: linux-armv4 }

@@ -129,6 +129,12 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 	if ((atr_size != 4) || (atr[0] != 0x3b) || (atr[1] != 0x02)) return ERROR;
 
 	reader->caid = 0x4AD2;
+	for(int32_t ci = 0; ci < reader->ctab.ctnum; ci++)
+	{
+		uint16_t c = reader->ctab.ctdata[ci].caid;
+		if((c == 0x4AD2 || c == 0x4AD3) && reader->ctab.ctdata[ci].mask == 0xFFFF)
+			{ reader->caid = c; break; }
+	}
 	if(!(reader->cas_version & 0x010000)){
 		if (atr[2] < 0x20) {
 			reader->cas_version = 10;
@@ -255,7 +261,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 		}
 
 		write_cmd(begin_cmd8, NULL);
-		if((cta_res[cta_lr - 2] & 0xF0) != 0x60){
+		if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60){
 			rdr_log(reader, "error: init begin cmd4 failed.");
 			return ERROR;
 		}
@@ -268,7 +274,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 
 		memcpy(key1, md5_key, 8);
 		memcpy(key2, md5_key + 8, 8);
-		memcpy(reader->des_key,randkey,sizeof(reader->des_key));
+		memcpy(reader->des_key, randkey, sizeof(reader->des_key));
 		if(cas_version >= 30){
 			des_ecb_encrypt(randkey, key1, 16);  //encrypt
 			des_ecb_decrypt(randkey, key2, 16);  //decrypt
@@ -331,6 +337,14 @@ E1 70 71 20 C7 FB 35 B1 EC 32 02 5C 0C 7E 04 CC
 62 8E 02 CB B0 4C 51 93 FB AD 41 25 52 3A 54 4A
 7B 58 FD 16 72 93 E9 A8 9B DA 23 25
 */
+static int32_t streamguard_cw_checksum_ok(const uint8_t *cw)
+{
+	return ((uint16_t)cw[0] + (uint16_t)cw[1] + (uint16_t)cw[2]) == (uint16_t)cw[3]
+	    && ((uint16_t)cw[4] + (uint16_t)cw[5] + (uint16_t)cw[6]) == (uint16_t)cw[7]
+	    && ((uint16_t)cw[8] + (uint16_t)cw[9] + (uint16_t)cw[10]) == (uint16_t)cw[11]
+	    && ((uint16_t)cw[12] + (uint16_t)cw[13] + (uint16_t)cw[14]) == (uint16_t)cw[15];
+}
+
 static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, struct s_ecm_answer *ea)
 {
 	uint8_t ecm_cmd[256] = {0x80, 0x32, 0x00, 0x00, 0x3C};
@@ -353,12 +367,13 @@ static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 	}
 
 	write_len = er->ecm[2] + 3;
+	if(write_len > (int32_t)sizeof(ecm_cmd) - 5) { rdr_log(reader, "error: ecm too long (%d).", write_len); return ERROR; }
 	ecm_cmd[4] = write_len;
 	memcpy(ecm_cmd + 5, er->ecm, write_len);
 	write_cmd(ecm_cmd, ecm_cmd + 5);
 	//rdr_log(reader, "result for send ecm_cmd,cta_lr=%d,status=0x%02X%02X",cta_lr,cta_res[cta_lr-2],cta_res[cta_lr-1]);
 
-	if ((cta_lr - 2) >= 2)
+	if (cta_lr >= 4)
 	{
 		read_size = cta_res[1];
 	}
@@ -382,19 +397,22 @@ static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 		return ERROR;
 	}
 	uint16_t tag=0;
+	int32_t tag_found = 0; // issue #29: tag=0 is only valid when B4 04 tag is actually present
 	for(i = 0; i < (data_len - 1); i++)
 	{
-		if (cas_version >= 30 && data[i] == 0xB4 && data[i + 1] == 0x04)
+		if (cas_version >= 30 && data[i] == 0xB4 && data[i + 1] == 0x04 && i + 5 < data_len)
+		{
 			tag = b2i(2, data + i + 4);
-;
-		if (data[i] == 0x83 && data[i + 1] == 0x16)
+			tag_found = 1;
+		}
+		if (data[i] == 0x83 && data[i + 1] == 0x16 && i + 3 < data_len)
 		{
 			if(cas_version <= 20 || data[i + 2] != 0 || data[i + 3] != 1)
 				break;
 		}
 	}
 
-	if (i >= data_len || (!is_valid(data + i, 8)) || (!is_valid(data + i + 8, 8))  )
+	if (i + 24 > data_len || (!is_valid(data + i, 8)) || (!is_valid(data + i + 8, 8))  )
 	{
 		rdr_log(reader, "error: not valid cw data...");
 		return ERROR;
@@ -418,10 +436,7 @@ static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 	if(cas_version < 20)
 		return OK;
 
-	if(((uint16_t)(ea->cw[0]) + (uint16_t)(ea->cw[1]) + (uint16_t)(ea->cw[2])) == (uint16_t)(ea->cw[3])
-	   && ((uint16_t)(ea->cw[4]) + (uint16_t)(ea->cw[5]) + (uint16_t)(ea->cw[6])) == (uint16_t)(ea->cw[7])
-	   && ((uint16_t)(ea->cw[8]) + (uint16_t)(ea->cw[9]) + (uint16_t)(ea->cw[10])) == (uint16_t)(ea->cw[11])
-	   && ((uint16_t)(ea->cw[12]) + (uint16_t)(ea->cw[13]) + (uint16_t)(ea->cw[14])) == (uint16_t)(ea->cw[15]))
+	if(streamguard_cw_checksum_ok(ea->cw))
 		return OK;
 
 	if((data[i + 5] & 0x10) != 0){
@@ -435,12 +450,30 @@ static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 		des_ecb_decrypt(ea->cw, key1, sizeof(ea->cw));  //decrypt
 	}
 
-	rdr_log(reader, "do_ecm: tag=%x", tag);
-	if (tag == 0x120 || tag == 0x100 || tag == 0x10A || tag == 0x101 || tag == 0x47 || tag == 0x92 || tag == 0xDE \
-	    || tag == 0x116 || tag == 0x1D6 || tag == 0xCD || tag == 0x3D || tag == 0x1D3 || tag == 0x16E || tag == 0x07) {
+	rdr_log(reader, "do_ecm: tag=%x%s", tag, tag_found ? "" : " (no B4 tag)");
+	/* issue #53: on some cards (e.g. Jiaxing Wasu 4AD3) the des_key 3DES
+	 * branch above already yields a valid CW while tag=0x00 is present;
+	 * running decrypt_cw_ex() again double-decrypts and blacks out.
+	 * Only run it when CW checksum is still bad, preserving issue #51
+	 * cards where tag=0 really needs the default-keybuf decryption. */
+	if (tag_found && streamguard_cw_checksum_ok(ea->cw)) {
+		rdr_log(reader, "do_ecm: CW checksum OK, skip decrypt_cw_ex (tag=%x, issue #53)", tag);
+	} else if (tag_found && (tag == 0x00 || tag == 0x120 || tag == 0x100 || tag == 0x10A || tag == 0x101 || tag == 0x47 || tag == 0x92 || tag == 0xDE \
+	    || tag == 0x116 || tag == 0x1D6 || tag == 0xCD || tag == 0x3D || tag == 0x1D3 || tag == 0x16E || tag == 0x07)) {
 		int32_t a=b2i(2, data);
 		int32_t b=b2i(2, data + i + 2);
 		decrypt_cw_ex(tag, a, b, tag, ea->cw);
+	} else if (tag_found) {
+		rdr_log(reader, "warning: unknown streamguard tag=%x, CW may stay encrypted (found but no picture); paste this line", tag);
+	}
+	/* issue #40: found but black screen - say whether decrypted CW passes
+	 * checksum, so log distinguishes wrong CW from box/time problems. */
+	if(streamguard_cw_checksum_ok(ea->cw))
+		rdr_log(reader, "do_ecm: CW checksum OK after decrypt");
+	else
+	{
+		rdr_log(reader, "warning: CW checksum mismatch after decrypt (tag=%x) - CW still encrypted/wrong key, found but no picture; paste do_ecm lines", tag);
+		return ERROR;
 	}
 	return OK;
 }
@@ -454,11 +487,13 @@ static int32_t streamguard_get_emm_type(EMM_PACKET *ep, struct s_reader *UNUSED(
 
 static int32_t streamguard_get_emm_filter(struct s_reader *rdr, struct s_csystem_emm_filter **emm_filters, uint32_t *filter_count)
 {
-	struct s_csystem_emm_filter *filters = *emm_filters;
-
-	if ((emm_filters == NULL) || (emm_filters[0] == NULL) || filter_count == NULL) {
+	if (emm_filters == NULL || filter_count == NULL) {
 		return ERROR;
 	}
+	if (*emm_filters == NULL && !cs_malloc(emm_filters, sizeof(struct s_csystem_emm_filter))) {
+		return ERROR;
+	}
+	struct s_csystem_emm_filter *filters = *emm_filters;
 
 	if (rdr->hexserial[2] + rdr->hexserial[3] + rdr->hexserial[4] + rdr->hexserial[5] == 0) {
 		rdr_log(rdr, "error: get emm filter failed (card serial is empty)!");
@@ -473,8 +508,8 @@ static int32_t streamguard_get_emm_filter(struct s_reader *rdr, struct s_csystem
 	filters[0].filter[0] = 0x82;
 	filters[0].mask[0] = 0xFF;
 	
-	memset(filters[0].filter + 1, 0xFF, 4);
-	memcpy(filters[0].mask + 1, rdr->hexserial + 2, 4);
+	memcpy(filters[0].filter + 1, rdr->hexserial + 2, 4);
+	memset(filters[0].mask + 1, 0xFF, 4);
 	*filter_count = 1;
 
 	return OK;
@@ -508,11 +543,12 @@ static int32_t streamguard_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 	}
 
 	len = SCT_LEN(ep->emm);
+	if(len > (int32_t)sizeof(emm_cmd) - 5) { rdr_log(reader, "error: emm too long (%d)", len); return ERROR; }
 	emm_cmd[4] = len;
 	memcpy(emm_cmd + 5, ep->emm, len);
 
 	write_cmd(emm_cmd, emm_cmd + 5);
-	if((cta_res[cta_lr - 2] & 0xF0) != 0x60){
+	if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60){
 		rdr_log(reader,"error: send emm cmd failed!");
 		return ERROR;
 	}
@@ -525,16 +561,16 @@ static int32_t streamguard_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 
 	// do_emm 2
 	len = SCT_LEN(ep->emm) - 3;
-	emm_cmd[4] = len;
-	memcpy(emm_cmd + 5, ep->emm + 3, len);
-	if (len < 5) {
+	if (len < 5 || len > (int32_t)sizeof(emm_cmd) - 5) {
 		rdr_log(reader, "error: emm cmd len to small(%d < 5)", len);
 		return ERROR;
 	}
+	emm_cmd[4] = len;
+	memcpy(emm_cmd + 5, ep->emm + 3, len);
 	memcpy(emm_cmd + 5 + 1, reader->hexserial + 2, 4);
 	write_cmd(emm_cmd, emm_cmd + 5);
 	
-	if((cta_res[cta_lr - 2] & 0xF0) != 0x60){
+	if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60){
 		rdr_log(reader,"error: send emm cmd 2 failed!");
 		return ERROR;
 	}
@@ -558,7 +594,7 @@ static int32_t streamguard_card_info(struct s_reader *reader)
 	def_resp;
 
 	write_cmd(get_provid_cmd, get_provid_cmd + 5);
-	if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
+	if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60) {
 		rdr_log(reader, "error: get provid  failed.");
 		return ERROR;
 	}
@@ -570,7 +606,7 @@ static int32_t streamguard_card_info(struct s_reader *reader)
 	}
 
 	reader->nprov = 0;
-	int count = ((nextReadSize - 3) / 46) < 4 ? (nextReadSize - 3) / 46 : 4;
+	int count = data_len >= 3 ? ((data_len - 3) / 46 < 4 ? (data_len - 3) / 46 : 4) : 0; /* issue #53: bound by actual data_len */
 	int i;
 	for(i = 0; i < count; i++){
 		if(data[i * 46 + 3] != 0xFF || data[i * 46 + 4] != 0xFF ){
@@ -593,28 +629,30 @@ static int32_t streamguard_card_info(struct s_reader *reader)
 			}
 		}
 	}
-	int bankid=0;
 	for(i = 0; i < reader->nprov; i++){
+		int bankid=0; /* issue #53: restart banks per provider */
+		int banks=0;
 		get_subscription_cmd[10] = reader->prid[i][2];
 		get_subscription_cmd[11] = reader->prid[i][3];
                 for(;;){
-			int j=0; /* record index restarts for each subscription bank */
+			int j=0; /* issue #53: record index restarts for each subscription bank */
+			if(++banks > 256) { rdr_log(reader, "error: too many subscription banks, stop."); break; }
 			get_subscription_cmd[5] = bankid;
 			write_cmd(get_subscription_cmd, get_subscription_cmd + 5);
-			if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
+			if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60) {
 				rdr_log(reader, "error:  get subscription failed.");
 				break;
 			}
 
 			data_len = streamguard_read_data(reader,cta_res[cta_lr - 1], data, &status);
-			if(data_len < 0){
+			if(data_len < 2){
 				rdr_log(reader, "error: read data failed for get subscription.");
 				break;
 			}
 
 			count = data[1];
 			int k;
-			for(k = 0; k < count && (3 + (j + 1) * 19) <= data_len; j++,k++){
+			for(k = 0; k < count && (3 + (j + 1) * 19) <= data_len; j++,k++){ /* issue #53: never read past data_len */
 				//if(data[j * 19 + 2 + 3] == 0 && data[j * 19 + 3 + 3] == 0) continue;
 
 				time_t start_t,end_t,subscription_t;

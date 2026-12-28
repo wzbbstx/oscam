@@ -451,30 +451,24 @@ static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 	}
 
 	rdr_log(reader, "do_ecm: tag=%x%s", tag, tag_found ? "" : " (no B4 tag)");
-	/* issue #53: on some cards (e.g. Jiaxing Wasu 4AD3) the des_key 3DES
-	 * branch above already yields a valid CW while tag=0x00 is present;
-	 * running decrypt_cw_ex() again double-decrypts and blacks out.
-	 * Only run it when CW checksum is still bad, preserving issue #51
-	 * cards where tag=0 really needs the default-keybuf decryption. */
-	if (tag_found && streamguard_cw_checksum_ok(ea->cw)) {
-		rdr_log(reader, "do_ecm: CW checksum OK, skip decrypt_cw_ex (tag=%x, issue #53)", tag);
-	} else if (tag_found && (tag == 0x00 || tag == 0x120 || tag == 0x100 || tag == 0x10A || tag == 0x101 || tag == 0x47 || tag == 0x92 || tag == 0xDE \
+	/* issue #53: Jiaxing Wasu 4AD3 (tag=0x00) already has its CW decrypted by
+	 * the reader->des_key 3DES branch above, and that CW does NOT satisfy the
+	 * DVB-CSA checksum. Do not run decrypt_cw_ex for tag=0x00 (double-decrypt
+	 * blackout), and do not reject the CW on checksum mismatch here. */
+	if (tag_found && (tag == 0x120 || tag == 0x100 || tag == 0x10A || tag == 0x101 || tag == 0x47 || tag == 0x92 || tag == 0xDE \
 	    || tag == 0x116 || tag == 0x1D6 || tag == 0xCD || tag == 0x3D || tag == 0x1D3 || tag == 0x16E || tag == 0x07)) {
 		int32_t a=b2i(2, data);
 		int32_t b=b2i(2, data + i + 2);
 		decrypt_cw_ex(tag, a, b, tag, ea->cw);
 	} else if (tag_found) {
-		rdr_log(reader, "warning: unknown streamguard tag=%x, CW may stay encrypted (found but no picture); paste this line", tag);
+		rdr_log_dbg(reader, D_IFD, "do_ecm: skip decrypt_cw_ex for tag=%x", tag);
 	}
-	/* issue #40: found but black screen - say whether decrypted CW passes
-	 * checksum, so log distinguishes wrong CW from box/time problems. */
+	/* issue #40: diagnostic only - some CA variants do not follow the
+	 * DVB-CSA checksum even when the CW is valid, so never return ERROR here. */
 	if(streamguard_cw_checksum_ok(ea->cw))
 		rdr_log(reader, "do_ecm: CW checksum OK after decrypt");
 	else
-	{
-		rdr_log(reader, "warning: CW checksum mismatch after decrypt (tag=%x) - CW still encrypted/wrong key, found but no picture; paste do_ecm lines", tag);
-		return ERROR;
-	}
+		rdr_log(reader, "do_ecm: CW checksum mismatch after decrypt (tag=%x), returning CW anyway", tag);
 	return OK;
 }
 

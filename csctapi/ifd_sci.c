@@ -14,6 +14,15 @@
 #include "ifd_sci_ioctl.h"
 #include "io_serial.h"
 #include "../oscam-string.h"
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+/* HiSilicon Hi3798CV200 SCI driver (hi3798cv200-sci) on DVB-IP1002 Debian
+ * exposes card presence / ATR through sysfs instead of the Dreambox-style
+ * private 's' ioctl family. Keep the original ioctl path for other boxes. */
+#define SCI_SYSFS_CANDIDATE "/sys/devices/platform/soc@f0000000/f8b18000.serial/sci"
 
 #define OK      0
 #define ERROR 1
@@ -21,6 +30,8 @@
 struct sr_data
 {
 	uint8_t old_reset;
+	uint8_t sysfs_mode;
+	char sysfs_dir[256];
 	unsigned char T;
 	uint32_t fs;
 	uint32_t ETU;
@@ -32,14 +43,86 @@ struct sr_data
 	unsigned char I;
 };
 
+static int32_t Sci_Sysfs_ReadLine(const char *dir, const char *name, char *buf, size_t len)
+{
+	char path[320];
+	FILE *f;
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	f = fopen(path, "r");
+	if (!f) { return ERROR; }
+	if (!fgets(buf, (int)len, f)) { fclose(f); return ERROR; }
+	fclose(f);
+	return OK;
+}
+
+static int32_t Sci_Sysfs_GetCardPresent(struct s_reader *reader, int32_t *status)
+{
+	struct sr_data *crdr_data = reader->crdr_data;
+	char line[128];
+	int v = 0;
+	if (Sci_Sysfs_ReadLine(crdr_data->sysfs_dir, "card_present", line, sizeof(line)) != OK)
+		{ return ERROR; }
+	if (sscanf(line, "%d", &v) != 1) { return ERROR; }
+	*status = v ? 1 : 0;
+	return OK;
+}
+
+static int32_t Sci_Sysfs_ReadATR(struct s_reader *reader, ATR *atr)
+{
+	struct sr_data *crdr_data = reader->crdr_data;
+	char line[512];
+	uint8_t buf[SCI_MAX_ATR_SIZE];
+	int32_t n = 0;
+	char *p;
+
+	if (Sci_Sysfs_ReadLine(crdr_data->sysfs_dir, "atr", line, sizeof(line)) != OK)
+		{ return ERROR; }
+	p = strstr(line, "len=");
+	if (p)
+	{
+		p += 4;
+		while (*p && (*p < '0' || *p > '9')) { p++; }
+		while (*p >= '0' && *p <= '9') { p++; }
+	}
+	else { p = line; }
+
+	while (*p && n < SCI_MAX_ATR_SIZE)
+	{
+		char *end = NULL;
+		unsigned long v;
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; }
+		if (!*p || !isxdigit((unsigned char)*p)) { break; }
+		v = strtoul(p, &end, 16);
+		if (end == p) { break; }
+		buf[n++] = (uint8_t)(v & 0xFF);
+		p = end;
+	}
+	if (n < 2)
+	{
+		rdr_log(reader, "ERROR: SCI sysfs ATR invalid: %s", line);
+		return ERROR;
+	}
+	rdr_log_dbg(reader, D_ATR, "SCI sysfs ATR (%d bytes): %s", n, line);
+	return ATR_InitFromArray(atr, buf, n);
+}
+
 static int32_t Sci_GetStatus(struct s_reader *reader, int32_t *status)
 {
+	struct sr_data *crdr_data = reader->crdr_data;
+	if (crdr_data && crdr_data->sysfs_mode)
+		{ return Sci_Sysfs_GetCardPresent(reader, status); }
 	call (ioctl(reader->handle, IOCTL_GET_IS_CARD_PRESENT, status)<0);
 	return OK;
 }
 
 static int32_t Sci_Deactivate(struct s_reader *reader)
 {
+	struct sr_data *crdr_data = reader->crdr_data;
+	if (crdr_data && crdr_data->sysfs_mode)
+	{
+		rdr_log_dbg(reader, D_IFD, "SCI sysfs mode: card activation managed by kernel driver");
+		return OK;
+	}
 	int32_t in = 0 ;
 	rdr_log(reader, "Deactivating card");
 	if (ioctl(reader->handle, IOCTL_GET_IS_CARD_PRESENT, &in)<0)
@@ -65,6 +148,18 @@ static int32_t Sci_Deactivate(struct s_reader *reader)
 
 static int32_t Sci_Activate(struct s_reader *reader)
 {
+	struct sr_data *crdr_data = reader->crdr_data;
+	if (crdr_data && crdr_data->sysfs_mode)
+	{
+		int32_t present = 0;
+		if (Sci_Sysfs_GetCardPresent(reader, &present) != OK || !present)
+		{
+			rdr_log(reader, "Error: no card is present in readerslot!");
+			return ERROR;
+		}
+		cs_sleepms(50);
+		return OK;
+	}
 	rdr_log_dbg(reader, D_IFD, "Is card present?");
 	int32_t in = 0;
 	if (ioctl(reader->handle, IOCTL_GET_IS_CARD_PRESENT, &in)<0)
@@ -269,6 +364,22 @@ static int32_t Sci_Read_ATR(struct s_reader *reader, ATR *atr)   // reads ATR on
 
 static int32_t Sci_Reset(struct s_reader *reader, ATR *atr)
 {
+	struct sr_data *crdr_data = reader->crdr_data;
+	if (crdr_data && crdr_data->sysfs_mode)
+	{
+		int32_t tries = 0;
+		while (tries++ < 10)
+		{
+			char line[128];
+			if (Sci_Sysfs_ReadLine(crdr_data->sysfs_dir, "state", line, sizeof(line)) == OK
+				&& strncmp(line, "ready", 5) == 0
+				&& Sci_Sysfs_ReadATR(reader, atr) == OK)
+				{ return OK; }
+			cs_sleepms(100);
+		}
+		rdr_log(reader, "ERROR: SCI sysfs ATR not ready");
+		return ERROR;
+	}
 	int32_t ret = ERROR;
 
 	SCI_PARAMETERS params;
@@ -389,8 +500,10 @@ static int32_t Sci_Reset(struct s_reader *reader, ATR *atr)
 
 static int32_t Sci_WriteSettings(struct s_reader *reader, unsigned char T, uint32_t fs, uint32_t ETU, uint32_t WWT, uint32_t CWT, uint32_t BWT, uint32_t EGT, unsigned char P, unsigned char I)
 {
-    cs_sleepms(150);
 	struct sr_data *crdr_data = reader->crdr_data;
+	if (crdr_data && crdr_data->sysfs_mode)
+		{ return OK; }
+    cs_sleepms(150);
 	//int32_t n;
 	SCI_PARAMETERS params;
 	//memset(&params,0,sizeof(SCI_PARAMETERS));
@@ -434,6 +547,8 @@ static int32_t Sci_WriteSettings(struct s_reader *reader, unsigned char T, uint3
 static int32_t Sci_FastReset(struct s_reader *reader, ATR *atr)
 {
 	struct sr_data *crdr_data = reader->crdr_data;
+	if (crdr_data && crdr_data->sysfs_mode)
+		{ return Sci_Reset(reader, atr); }
 	int8_t atr_ok = 1; // initiate atr in ERROR
 	uint32_t timeout = ATR_TIMEOUT;
 	unsigned char buf[SCI_MAX_ATR_SIZE];
@@ -511,6 +626,17 @@ static int32_t Sci_Init(struct s_reader *reader)
 		{ return ERROR; }
 	struct sr_data *crdr_data = reader->crdr_data;
 	crdr_data->old_reset = 1;
+	crdr_data->sysfs_mode = 0;
+	{
+		char path[320];
+		snprintf(path, sizeof(path), "%s/card_present", SCI_SYSFS_CANDIDATE);
+		if (access(path, R_OK) == 0)
+		{
+			snprintf(crdr_data->sysfs_dir, sizeof(crdr_data->sysfs_dir), "%s", SCI_SYSFS_CANDIDATE);
+			crdr_data->sysfs_mode = 1;
+			rdr_log(reader, "SCI sysfs mode enabled (%s)", crdr_data->sysfs_dir);
+		}
+	}
 	reader->handle_nr = reader->handle + 1;
 	return OK;
 }
@@ -542,6 +668,9 @@ static int32_t Sci_Close(struct s_reader *reader)
 
 static int32_t sci_write_settings(struct s_reader *reader, struct s_cardreader_settings *s)
 {
+	struct sr_data *crdr_data = reader->crdr_data;
+	if (crdr_data && crdr_data->sysfs_mode)
+		{ return OK; }
 	if(reader->cardmhz > 2000)   // only for dreambox internal pll readers clockspeed can be set precise others like vu ignore it and work always at 4.5 Mhz
 	{
 		// P fixed at 5V since this is default class A card, and TB is deprecated

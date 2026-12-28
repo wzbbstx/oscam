@@ -436,7 +436,7 @@ static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 	}
 
 	rdr_log(reader, "do_ecm: tag=%x", tag);
-	if (tag == 0x00 || tag == 0x120 || tag == 0x100 || tag == 0x10A || tag == 0x101 || tag == 0x47 || tag == 0x92 || tag == 0xDE \
+	if (tag == 0x120 || tag == 0x100 || tag == 0x10A || tag == 0x101 || tag == 0x47 || tag == 0x92 || tag == 0xDE \
 	    || tag == 0x116 || tag == 0x1D6 || tag == 0xCD || tag == 0x3D || tag == 0x1D3 || tag == 0x16E || tag == 0x07) {
 		int32_t a=b2i(2, data);
 		int32_t b=b2i(2, data + i + 2);
@@ -595,10 +595,10 @@ static int32_t streamguard_card_info(struct s_reader *reader)
 	}
 	int bankid=0;
 	for(i = 0; i < reader->nprov; i++){
-		int j=0;
 		get_subscription_cmd[10] = reader->prid[i][2];
 		get_subscription_cmd[11] = reader->prid[i][3];
                 for(;;){
+			int j=0; /* record index restarts for each subscription bank */
 			get_subscription_cmd[5] = bankid;
 			write_cmd(get_subscription_cmd, get_subscription_cmd + 5);
 			if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
@@ -614,7 +614,7 @@ static int32_t streamguard_card_info(struct s_reader *reader)
 
 			count = data[1];
 			int k;
-			for(k = 0; k < count; j++,k++){
+			for(k = 0; k < count && (3 + (j + 1) * 19) <= data_len; j++,k++){
 				//if(data[j * 19 + 2 + 3] == 0 && data[j * 19 + 3 + 3] == 0) continue;
 
 				time_t start_t,end_t,subscription_t;
@@ -636,7 +636,7 @@ static int32_t streamguard_card_info(struct s_reader *reader)
 				strftime(start_day, sizeof(start_day), "%Y-%m-%d %H:%M:%S", &tm_start);
 				strftime(end_day, sizeof(end_day), "%Y-%m-%d %H:%M:%S", &tm_end);
 
-				if(!j)
+				if(!j && !bankid)
 					rdr_log(reader, "entitlements for provider: %d (%04X:%06X)", i, reader->caid, b2i(2, &reader->prid[i][2]));
 				rdr_log(reader, "    chid: %04"PRIX64" auth:%s  valid:%s - %s", product_id,  subscription_day, start_day, end_day);
 

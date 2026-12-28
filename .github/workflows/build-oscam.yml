@@ -221,6 +221,19 @@ jobs:
 
       - name: Build OSCam (dynamic, glibc + OpenSSL + emu + WebIf, no -static)
         run: |
+          # 与静态版一致，内嵌 SoftCam.Key（WITH_EMU/WITH_SOFTCAM 需要 _binary_SoftCam_Key_* 符号）
+          touch SoftCam.Key
+          cat > "$RUNNER_TEMP/softcam_key.S" <<'EOF'
+              .section .rodata
+              .balign 8
+              .global _binary_SoftCam_Key_start
+              .global _binary_SoftCam_Key_end
+          _binary_SoftCam_Key_start:
+              .incbin "SoftCam.Key"
+          _binary_SoftCam_Key_end:
+          EOF
+          "$ZIG" cc -target "$TRIPLE" -c "$RUNNER_TEMP/softcam_key.S" -o "$RUNNER_TEMP/softcam_key.o"
+
           OSSL_ROOT="${RUNNER_TEMP}/openssl"
           make -j"$(nproc)" \
             BUILD_DIR="$RUNNER_TEMP/obj-dyn" \
@@ -228,6 +241,8 @@ jobs:
             STRIP=true \
             EXTRA_LDFLAGS="-s" \
             EXTRA_CFLAGS="-Wno-error=date-time" \
+            EXTRA_LIBS="$RUNNER_TEMP/softcam_key.o" \
+            SOFTCAM_LDFLAGS= \
             USE_SSL=1 \
             SSL_LIB="$OSSL_ROOT/libssl.so" \
             LIBCRYPTO_LIB="$OSSL_ROOT/libcrypto.so" \
@@ -425,7 +440,7 @@ jobs:
              带 rpath=\$ORIGIN，优先加载同目录的 libssl.so.3 / libcrypto.so.3。
              所有版本均未编译 libusb / PCSC 支持，支持内置串口/读卡器类型 (Phoenix、Smargo、SC8in1 等)，
              如需 USB CCID 智能卡读卡器请自行编译或反馈。
-          2) 静态版会内嵌编译时仓库根目录的 SoftCam.Key (没有则内嵌空文件)；
+          2) 所有 Linux 版本都会内嵌编译时仓库根目录的 SoftCam.Key (没有则内嵌空文件)；
              运行时仍会读取配置目录下的 SoftCam.Key，可直接放置自己的密钥文件。
           3) 校验: sha256sum -c SHA256SUMS
           EOF

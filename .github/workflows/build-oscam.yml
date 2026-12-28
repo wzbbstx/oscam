@@ -148,6 +148,119 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  linux-dynamic:
+    name: Linux ${{ matrix.name }} (dynamic, no -static)
+    runs-on: ubuntu-latest
+    env:
+      TRIPLE: ${{ matrix.triple }}
+      OSSL: ${{ matrix.ossl }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64,      triple: x86_64-linux-gnu,        ossl: linux-x86_64 }
+          - { name: i686,        triple: i686-linux-gnu,          ossl: linux-x86 }
+          - { name: aarch64,     triple: aarch64-linux-gnu,       ossl: linux-aarch64 }
+          - { name: armv7,       triple: arm-linux-gnueabihf,     ossl: linux-armv4 }
+          - { name: armel,       triple: arm-linux-gnueabi,       ossl: linux-armv4 }
+          - { name: mips64el,    triple: mips64el-linux-gnuabi64, ossl: linux64-mips64 }
+          - { name: riscv64,     triple: riscv64-linux-gnu,       ossl: linux64-riscv64 }
+          - { name: loongarch64, triple: loongarch64-linux-gnu,   ossl: linux64-loongarch64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install zig compiler
+        run: |
+          python3 -m pip install --upgrade pip >/dev/null
+          python3 -m pip install "ziglang==${ZIG_VERSION}"
+          ZIG_DIR="$(python3 -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')"
+          echo "ZIG=${ZIG_DIR}/zig" >> "$GITHUB_ENV"
+          echo "${ZIG_DIR}" >> "$GITHUB_PATH"
+          "${ZIG_DIR}/zig" version
+
+      - name: Prepare toolchain wrapper
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          cat > "$RUNNER_TEMP/zig-cc" <<'EOF'
+          #!/bin/sh
+          exec "$ZIG" cc -target "$TRIPLE" "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/zig-cc"
+          "$RUNNER_TEMP/zig-cc" -dumpmachine
+
+      - name: Cache OpenSSL source
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/openssl-src
+          key: openssl-src-${{ env.OPENSSL_VERSION }}
+
+      - name: Build OpenSSL (shared, ${{ matrix.ossl }})
+        run: |
+          OSSL_ROOT="${RUNNER_TEMP}/openssl"
+          mkdir -p "$OSSL_ROOT"
+          if [ ! -d "$HOME/.cache/openssl-src/openssl-${OPENSSL_VERSION}" ]; then
+            mkdir -p "$HOME/.cache/openssl-src"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/openssl.tar.gz" \
+              "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+            tar xzf "$RUNNER_TEMP/openssl.tar.gz" -C "$HOME/.cache/openssl-src"
+          fi
+          cp -a "$HOME/.cache/openssl-src/openssl-${OPENSSL_VERSION}/." "$OSSL_ROOT/"
+          cd "$OSSL_ROOT"
+          ./Configure ${{ matrix.ossl }} \
+            shared no-static no-tests no-docs no-apps no-async \
+            -DBROKEN_CLANG_ATOMICS \
+            CC="$RUNNER_TEMP/zig-cc" AR="zig ar"
+          make -j"$(nproc)" build_libs
+          ls -lh libssl.so.3* libcrypto.so.3*
+
+      - name: Build OSCam (dynamic, glibc + OpenSSL + emu + WebIf, no -static)
+        run: |
+          OSSL_ROOT="${RUNNER_TEMP}/openssl"
+          make -j"$(nproc)" \
+            BUILD_DIR="$RUNNER_TEMP/obj-dyn" \
+            CC="$RUNNER_TEMP/zig-cc" \
+            STRIP=true \
+            EXTRA_LDFLAGS="-s" \
+            EXTRA_CFLAGS="-Wno-error=date-time" \
+            USE_SSL=1 \
+            SSL_LIB="$OSSL_ROOT/libssl.so" \
+            LIBCRYPTO_LIB="$OSSL_ROOT/libcrypto.so" \
+            SSL_CFLAGS="-DWITH_SSL=1 -DWITH_LIBCRYPTO=1 -I$OSSL_ROOT/include"
+
+      - name: Collect binary
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq patchelf
+          VER="$(./config.sh --oscam-version)"
+          OSSL_ROOT="${RUNNER_TEMP}/openssl"
+          BIN="$(find Distribution -maxdepth 1 -type f -name 'oscam-*' ! -name '*.debug' | head -n 1)"
+          test -n "$BIN"
+          patchelf --set-rpath '$ORIGIN' "$BIN"
+          file "$BIN"
+          readelf -d "$BIN" | grep -E 'NEEDED|RUNPATH|RPATH'
+          mkdir -p dist/lib
+          cp "$BIN" "dist/oscam-${VER}-linux-${{ matrix.name }}-gnu-dynamic"
+          cp -L "$OSSL_ROOT/libssl.so.3" dist/lib/libssl.so.3
+          cp -L "$OSSL_ROOT/libcrypto.so.3" dist/lib/libcrypto.so.3
+          strip --strip-unneeded dist/lib/libssl.so.3 dist/lib/libcrypto.so.3
+          tar -czf "dist/oscam-${VER}-linux-${{ matrix.name }}-gnu-dynamic.tar.gz" \
+            -C "$GITHUB_WORKSPACE/dist" "oscam-${VER}-linux-${{ matrix.name }}-gnu-dynamic" \
+            -C "$GITHUB_WORKSPACE/dist/lib" libssl.so.3 libcrypto.so.3
+          rm -rf dist/lib
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oscam-linux-${{ matrix.name }}-dynamic
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
   android:
     name: Android ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -248,8 +361,8 @@ jobs:
   release:
     name: Package & Release
     runs-on: ubuntu-latest
-    needs: [linux, android]
-    if: ${{ !cancelled() && (needs.linux.result == 'success' || needs.android.result == 'success') }}
+    needs: [linux, linux-dynamic, android]
+    if: ${{ !cancelled() && (needs.linux.result == 'success' || needs.linux-dynamic.result == 'success' || needs.android.result == 'success') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -268,11 +381,17 @@ jobs:
           cat > dist/README.txt <<EOF
           OSCam ${VER} (commit ${SHA}) 多平台云构建
           构建时间(UTC): $(date -u '+%Y-%m-%d %H:%M')
-          OpenSSL: ${OPENSSL_VERSION} (静态链接) / WebIf + emu(SoftCam.Key) 已启用
+          OpenSSL: ${OPENSSL_VERSION} (静态版内置静态库 / 动态版附带同版本 .so) / WebIf + emu 已启用
 
           == 文件说明 ==
-          oscam-${VER}-linux-<arch>-musl-ssl       Linux musl 静态单文件，零依赖
+          oscam-${VER}-linux-<arch>-musl-ssl              Linux musl 静态单文件，零依赖 (约 6 MB)
+          oscam-${VER}-linux-<arch>-gnu-dynamic           动态版单文件 (约 1.5 MB，rpath=$ORIGIN，需同目录或系统有 libssl.so.3 / libcrypto.so.3)
+          oscam-${VER}-linux-<arch>-gnu-dynamic.tar.gz   动态版打包：oscam + libssl.so.3 + libcrypto.so.3，解压即用
           oscam-${VER}-android-<abi>-p${NDK_API}          Android 动态链接二进制 (API ${NDK_API}+)
+
+          == 动态版可用架构 ==
+          x86_64 / i686 / aarch64 / armv7 / armel / mips64el / riscv64 / loongarch64 (glibc 动态链接)
+          要求目标系统 glibc >= 2.34 (Debian 12+、Ubuntu 22.04+ 等)；mipsel / mips / powerpc 因 Zig 未提供对应 glibc 运行库，仅提供 musl 静态单文件。
 
           == Linux 架构对照 ==
           x86_64      : 软路由 x86_64(OpenWrt/ImmortalWrt/iStoreOS)、群晖、Ubuntu/Debian/CentOS PC
@@ -293,15 +412,19 @@ jobs:
           x86_64 / x86: 模拟器、ChromeOS、x86 平板
 
           == 使用 ==
-          chmod +x oscam-... && ./oscam-... -c /path/to/config -d
+          静态版: chmod +x oscam-...-musl-ssl && ./oscam-...-musl-ssl -c /path/to/config -d
+          动态版: tar -xzf oscam-...-gnu-dynamic.tar.gz，在解压目录执行 ./oscam-...-gnu-dynamic -c /path/to/config -d
+                  (若系统已装 OpenSSL 3.x 的 libssl.so.3 / libcrypto.so.3，也可单独使用 oscam-...-gnu-dynamic 单文件)
           WebIf 默认端口 8888 (见 oscam.conf 的 [webif])；-b 后台运行，-h 查看帮助。
           默认配置目录为 /usr/local/etc，建议始终用 -c 指定自己的配置目录。
           OpenWrt 路由可放 /usr/bin/oscam 或 /opt/oscam，开机脚本自行配置。
           Android 可用 adb push 到 /data/local/tmp 后 chmod +x 运行 (Termux 同理)。
 
           == 说明 ==
-          1) 所有二进制均内置静态 OpenSSL，无需系统 openssl 库；未编译 libusb / PCSC 支持，
-             支持内置串口/读卡器类型 (Phoenix、Smargo、SC8in1 等)，如需 USB CCID 智能卡读卡器请自行编译或反馈。
+          1) 静态版内置静态 OpenSSL，零系统依赖；动态版动态链接 glibc 与 OpenSSL 3.x，体积约 1.5 MB，
+             带 rpath=\$ORIGIN，优先加载同目录的 libssl.so.3 / libcrypto.so.3。
+             所有版本均未编译 libusb / PCSC 支持，支持内置串口/读卡器类型 (Phoenix、Smargo、SC8in1 等)，
+             如需 USB CCID 智能卡读卡器请自行编译或反馈。
           2) 静态版会内嵌编译时仓库根目录的 SoftCam.Key (没有则内嵌空文件)；
              运行时仍会读取配置目录下的 SoftCam.Key，可直接放置自己的密钥文件。
           3) 校验: sha256sum -c SHA256SUMS

@@ -98,6 +98,7 @@ static int32_t Sci_Sysfs_ReadATR(struct s_reader *reader, ATR *atr)
 	{
 		int hi, lo;
 		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; }
+		if (!p[0] || !p[1]) { break; }
 		hi = Sci_HexVal(p[0]);
 		lo = Sci_HexVal(p[1]);
 		if (hi < 0 || lo < 0) { break; }

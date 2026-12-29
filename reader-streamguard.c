@@ -172,7 +172,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 
 	if(cas_version >= 20){
 		write_cmd(begin_cmd2, begin_cmd2 + 5);
-		if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) == 0x60) {
+		if(cta_lr >= 2 && (cta_res[cta_lr - 2] & 0xF0) == 0x60) {
 			data_len = streamguard_read_data(reader,cta_res[cta_lr - 1], data, &status);
 			if(data_len < 0){
 				rdr_log(reader, "error: init read data failed 1.");

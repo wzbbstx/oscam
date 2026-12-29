@@ -4,7 +4,8 @@ SHELL = /bin/sh
 .SUFFIXES: .o .c
 .PHONY: all tests run-tests help README.build README.config simple default debug config menuconfig allyesconfig allnoconfig defconfig clean distclean submodules
 
-VER        := $(shell ./config.sh --oscam-version)
+# Append Beijing-time build stamp (YYYYMMDD-HHMM) to the Version string
+VER        := $(shell ./config.sh --oscam-version)-$(shell TZ=CST-8 date +"%Y%m%d-%H%M")
 GIT_SHA    := $(shell ./config.sh --oscam-commit)
 BUILD_DATE := $(shell date +"%d.%m.%Y %T")
 

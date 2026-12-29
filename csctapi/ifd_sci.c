@@ -26,13 +26,10 @@
  * the kernel driver only starts card clock / reset / ATR when userspace
  * issues TIOCSISO7816 and reads ATR bytes from the tty device. Keep the
  * struct/ABI identical to include/uapi/linux/serial.h for older toolchains. */
-#ifndef TIOCSISO7816
+/* Fixed ABI values from include/uapi/asm-generic/ioctls.h; avoid depending on
+ * libc headers that may define TIOCSISO7816 via an incomplete struct type. */
 #define SCI_TIOCGISO7816 0x80285442
 #define SCI_TIOCSISO7816 0xC0285443
-#else
-#define SCI_TIOCGISO7816 TIOCGISO7816
-#define SCI_TIOCSISO7816 TIOCSISO7816
-#endif
 #define SCI_ISO7816_ENABLED 0x1
 #define SCI_ISO7816_T(t) (((t) & 0x0f) << 4)
 struct sci_iso7816_params

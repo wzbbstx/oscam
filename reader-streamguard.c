@@ -114,7 +114,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 	                    0x46, 0x2C, 0x6D, 0x2E, 0x7E, 0x3B, 0x3D, 0x6E, 0x3C, 0x37};
 	uint8_t randkey[16] = {0};
 	uint8_t key1[8], key2[8];
-	uint8_t data[257];
+	uint8_t data[CTA_RES_LEN];
 	uint8_t boxID[4] = {0xFF, 0xFF, 0xFF, 0xFF};
 	uint8_t md5_key[16] = {0};
 
@@ -348,7 +348,7 @@ static int32_t streamguard_cw_checksum_ok(const uint8_t *cw)
 static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, struct s_ecm_answer *ea)
 {
 	uint8_t ecm_cmd[256] = {0x80, 0x32, 0x00, 0x00, 0x3C};
-	uint8_t data[256];
+	uint8_t data[CTA_RES_LEN];
 	int32_t ecm_len;
 	int32_t i = 0;
 	int32_t write_len = 0;
@@ -475,7 +475,9 @@ static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 
 static int32_t streamguard_get_emm_type(EMM_PACKET *ep, struct s_reader *UNUSED(reader))
 {
-	ep->type = EMM_UNKNOWN;		// need more working.
+	/* StreamGuard EMM on PID 0x150: precise hardware filter already matches card */
+	ep->type = EMM_UNIQUE;
+	ep->skip_filter_check = 1;
 	return OK;
 }
 
@@ -497,13 +499,13 @@ static int32_t streamguard_get_emm_filter(struct s_reader *rdr, struct s_csystem
 	memset(filters[0].filter, 0, sizeof(filters[0].filter));
 	memset(filters[0].mask, 0, sizeof(filters[0].mask));
 
-	filters[0].type = EMM_UNKNOWN;		// need more working.
+	filters[0].type = EMM_UNIQUE;		// 0x83 + 3-byte card address: cas_version 30 EMM
 	filters[0].enabled = 1;
-	filters[0].filter[0] = 0x82;
+	filters[0].filter[0] = 0x83;
 	filters[0].mask[0] = 0xFF;
-	
-	memcpy(filters[0].filter + 1, rdr->hexserial + 2, 4);
-	memset(filters[0].mask + 1, 0xFF, 4);
+	/* dvbapi filter byte3..5 maps to EMM byte5..7 (3-byte card address) */
+	memcpy(filters[0].filter + 3, rdr->hexserial + 2, 3);
+	memset(filters[0].mask + 3, 0xFF, 3);
 	*filter_count = 1;
 
 	return OK;
@@ -515,13 +517,11 @@ static int32_t streamguard_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 	def_resp;
 	int32_t len;
 	uint16_t status;
-	uint8_t data[256];
-    uint32_t cas_version = reader->cas_version & 0x00FFFFL;
-
+	uint8_t data[CTA_RES_LEN];
 	struct timeb now;
 	cs_ftime(&now);
 	int64_t gone = comp_timeb(&now, &reader->emm_last);
-	if(gone < 19*1000) {
+	if(gone < 1000) {
 		return ERROR;
 	}
 	reader->emm_last = now; // issue #39: throttle was never armed, EMM flood could wedge card after minutes
@@ -531,10 +531,9 @@ static int32_t streamguard_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 		return ERROR;
 	}
 
-	if(cas_version >= 30 && ep->emm[0] == 0x83){
-		rdr_log(reader, "Receive refresh cmd");
-		return OK; // handled/skip: ERROR caused endless EMM retries
-	}
+	/* cas_version 30 0x83 EMM carries our card authorization; send to card */
+	if(ep->emm[0] == 0x83)
+		rdr_log_dbg(reader, D_IFD, "do_emm: 0x83 authorization EMM, len=%d", SCT_LEN(ep->emm));
 
 	len = SCT_LEN(ep->emm);
 	if(len > (int32_t)sizeof(emm_cmd) - 5) { rdr_log(reader, "error: emm too long (%d)", len); return ERROR; }
@@ -546,35 +545,16 @@ static int32_t streamguard_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 		rdr_log(reader,"error: send emm cmd failed!");
 		return ERROR;
 	}
-	len = cta_res[1];
-	if((len != streamguard_read_data(reader, len, data, &status)) ||
-	    (cta_res[cta_lr - 2] != 0x90) || (cta_res[cta_lr - 1] != 0x00)){
-		rdr_log(reader, "error: read data failed for emm cmd returned.");
+	len = cta_res[cta_lr - 1];
+	/* streamguard_read_data() shadows cta_res/cta_lr: judge by its own status */
+	if((len != streamguard_read_data(reader, len, data, &status)) || (status != 0x9000)){
+		rdr_log(reader, "error: read data failed for emm cmd returned (SW=%04X, len=%d).", status, len);
 		return ERROR;
 	}
 
-	// do_emm 2
-	len = SCT_LEN(ep->emm) - 3;
-	if (len < 5 || len > (int32_t)sizeof(emm_cmd) - 5) {
-		rdr_log(reader, "error: emm cmd len to small(%d < 5)", len);
-		return ERROR;
-	}
-	emm_cmd[4] = len;
-	memcpy(emm_cmd + 5, ep->emm + 3, len);
-	memcpy(emm_cmd + 5 + 1, reader->hexserial + 2, 4);
-	write_cmd(emm_cmd, emm_cmd + 5);
-	
-	if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60){
-		rdr_log(reader,"error: send emm cmd 2 failed!");
-		return ERROR;
-	}
-	len = cta_res[1];
-	if((len != streamguard_read_data(reader, len, data, &status)) ||
-	    (cta_res[cta_lr - 2] != 0x90) || (cta_res[cta_lr - 1] != 0x00)){
-		rdr_log(reader, "error: read data failed for emm cmd 2 returned.");
-		return ERROR;
-	}
-
+	/* First APDU (0x80 0x30) already wrote the authorization; card confirms
+	 * with 6-byte payload + 9000. The legacy second APDU is not accepted by
+	 * cas_version 30 cards (SW=6C00) and must not be sent. */
 	return OK;
 }
 
@@ -582,7 +562,7 @@ static int32_t streamguard_card_info(struct s_reader *reader)
 {
 	uint8_t get_provid_cmd[12] = {0x00, 0xB2, 0x00,0x06, 0x07, 0x00, 0x05, 0xFF, 0x00, 0x02, 0xFF, 0xFF};
 	uint8_t get_subscription_cmd[12] = {0x00, 0xB2, 0x00, 0x07, 0x07, 0x00, 0xFA, 0xFF, 0x00, 0x02, 0x03, 0xD4};
-	uint8_t data[256];
+	uint8_t data[CTA_RES_LEN];
 	uint16_t status = 0;
 
 	def_resp;

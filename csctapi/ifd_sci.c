@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include <termios.h>
 #include <sys/ioctl.h>
-#include <sys/select.h>
+#include <poll.h>
 
 /* Linux serial ISO7816 (e.g. HiSilicon hi3798cv200-sci on DVB-IP1002):
  * the kernel driver only starts card clock / reset / ATR when userspace
@@ -140,21 +140,28 @@ static int32_t Sci_Sysfs_ReadATR(struct s_reader *reader, ATR *atr)
 static void Sci_Sysfs_SetRawTermios(struct s_reader *reader)
 {
 	struct termios tio;
-	if (tcgetattr(reader->handle, &tio) != 0) { return; }
-	tio.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+	if (tcgetattr(reader->handle, &tio) != 0)
+	{
+		rdr_log_dbg(reader, D_IFD, "SCI tcgetattr failed (errno=%d %s)", errno, strerror(errno));
+		return;
+	}
+	tio.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON | IXOFF);
 	tio.c_oflag &= ~OPOST;
 	tio.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
-	tio.c_cflag &= ~(CSIZE | PARENB);
+	tio.c_cflag &= ~(CSIZE | PARENB | CRTSCTS);
 	tio.c_cflag |= CS8 | CLOCAL | CREAD;
 	tio.c_cc[VTIME] = 0;
 	tio.c_cc[VMIN] = 1;
-	tcsetattr(reader->handle, TCSANOW, &tio);
+	if (tcsetattr(reader->handle, TCSANOW, &tio) != 0)
+	{
+		rdr_log_dbg(reader, D_IFD, "SCI tcsetattr failed (errno=%d %s)", errno, strerror(errno));
+	}
 }
 
 static int32_t Sci_Sysfs_ConfigureIso7816(struct s_reader *reader, int32_t force)
 {
 	struct sci_iso7816_params want, cur;
-	uint32_t mhz, clk;
+	uint32_t mhz;
 
 	memset(&want, 0, sizeof(want));
 	memset(&cur, 0, sizeof(cur));
@@ -162,12 +169,12 @@ static int32_t Sci_Sysfs_ConfigureIso7816(struct s_reader *reader, int32_t force
 	want.tg = 0;
 	want.sc_fi = 372;
 	want.sc_di = 1;
-	/* Mirrors dvbip-oscam: mhz * 10000 clamped to [1 MHz, 5 MHz], default 5 MHz. */
+	/* Mirrors dvbip-oscam: clamp mhz to [100, 500] before *10000 (1..5 MHz).
+	 * OSCam's default mhz=357 yields 3.57 MHz unless mhz=500 is configured. */
 	mhz = (reader->mhz > 0) ? (uint32_t)reader->mhz : 500;
-	clk = mhz * 10000;
-	if (clk < 1000000) { clk = 1000000; }
-	if (clk > 5000000) { clk = 5000000; }
-	want.clk = clk;
+	if (mhz < 100) { mhz = 100; }
+	if (mhz > 500) { mhz = 500; }
+	want.clk = mhz * 10000;
 
 	if (!force && ioctl(reader->handle, SCI_TIOCGISO7816, &cur) == 0 &&
 		(cur.flags & SCI_ISO7816_ENABLED) &&
@@ -200,14 +207,12 @@ static int32_t Sci_Sysfs_ReadATRFromTTY(struct s_reader *reader, ATR *atr)
 
 	while (n < SCI_MAX_ATR_SIZE && loops++ < 24)
 	{
-		struct timeval tv;
-		fd_set rfds;
+		struct pollfd pfd;
 		int r;
-		FD_ZERO(&rfds);
-		FD_SET(reader->handle, &rfds);
-		tv.tv_sec = 0;
-		tv.tv_usec = 100000;
-		r = select(reader->handle + 1, &rfds, NULL, NULL, &tv);
+		pfd.fd = reader->handle;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		r = poll(&pfd, 1, 100);
 		if (r > 0)
 		{
 			ssize_t got = read(reader->handle, buf + n, (size_t)(sizeof(buf) - n));

@@ -18,6 +18,32 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <termios.h>
+#include <sys/ioctl.h>
+#include <sys/select.h>
+
+/* Linux serial ISO7816 (e.g. HiSilicon hi3798cv200-sci on DVB-IP1002):
+ * the kernel driver only starts card clock / reset / ATR when userspace
+ * issues TIOCSISO7816 and reads ATR bytes from the tty device. Keep the
+ * struct/ABI identical to include/uapi/linux/serial.h for older toolchains. */
+#ifndef TIOCSISO7816
+#define SCI_TIOCGISO7816 0x80285442
+#define SCI_TIOCSISO7816 0xC0285443
+#else
+#define SCI_TIOCGISO7816 TIOCGISO7816
+#define SCI_TIOCSISO7816 TIOCSISO7816
+#endif
+#define SCI_ISO7816_ENABLED 0x1
+#define SCI_ISO7816_T(t) (((t) & 0x0f) << 4)
+struct sci_iso7816_params
+{
+	uint32_t flags;
+	uint32_t tg;
+	uint32_t sc_fi;
+	uint32_t sc_di;
+	uint32_t clk;
+	uint32_t reserved[5];
+};
 
 /* HiSilicon Hi3798CV200 SCI driver (hi3798cv200-sci) on DVB-IP1002 Debian
  * exposes card presence / ATR through sysfs instead of the Dreambox-style
@@ -114,6 +140,99 @@ static int32_t Sci_Sysfs_ReadATR(struct s_reader *reader, ATR *atr)
 	return ATR_InitFromArray(atr, buf, n);
 }
 
+static void Sci_Sysfs_SetRawTermios(struct s_reader *reader)
+{
+	struct termios tio;
+	if (tcgetattr(reader->handle, &tio) != 0) { return; }
+	tio.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+	tio.c_oflag &= ~OPOST;
+	tio.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+	tio.c_cflag &= ~(CSIZE | PARENB);
+	tio.c_cflag |= CS8 | CLOCAL | CREAD;
+	tio.c_cc[VTIME] = 0;
+	tio.c_cc[VMIN] = 1;
+	tcsetattr(reader->handle, TCSANOW, &tio);
+}
+
+static int32_t Sci_Sysfs_ConfigureIso7816(struct s_reader *reader, int32_t force)
+{
+	struct sci_iso7816_params want, cur;
+	uint32_t mhz, clk;
+
+	memset(&want, 0, sizeof(want));
+	memset(&cur, 0, sizeof(cur));
+	want.flags = SCI_ISO7816_ENABLED | SCI_ISO7816_T(ATR_PROTOCOL_TYPE_T0);
+	want.tg = 0;
+	want.sc_fi = 372;
+	want.sc_di = 1;
+	/* Mirrors dvbip-oscam: mhz * 10000 clamped to [1 MHz, 5 MHz], default 5 MHz. */
+	mhz = (reader->mhz > 0) ? (uint32_t)reader->mhz : 500;
+	clk = mhz * 10000;
+	if (clk < 1000000) { clk = 1000000; }
+	if (clk > 5000000) { clk = 5000000; }
+	want.clk = clk;
+
+	if (!force && ioctl(reader->handle, SCI_TIOCGISO7816, &cur) == 0 &&
+		(cur.flags & SCI_ISO7816_ENABLED) &&
+		cur.sc_fi == want.sc_fi && cur.sc_di == want.sc_di && cur.clk == want.clk)
+	{
+		return OK; /* active card with matching parameters, keep it */
+	}
+	if (ioctl(reader->handle, SCI_TIOCGISO7816, &cur) == 0 &&
+		(cur.flags & SCI_ISO7816_ENABLED))
+	{
+		struct sci_iso7816_params off;
+		memset(&off, 0, sizeof(off));
+		ioctl(reader->handle, SCI_TIOCSISO7816, &off);
+		cs_sleepms(100);
+	}
+	if (ioctl(reader->handle, SCI_TIOCSISO7816, &want) < 0)
+	{
+		rdr_log(reader, "ERROR: TIOCSISO7816 failed (errno=%d %s)", errno, strerror(errno));
+		return ERROR;
+	}
+	rdr_log_dbg(reader, D_IFD, "SCI ISO7816: T=0 Fi=%u Di=%u clock=%u Hz",
+		(unsigned)want.sc_fi, (unsigned)want.sc_di, (unsigned)want.clk);
+	return OK;
+}
+
+static int32_t Sci_Sysfs_ReadATRFromTTY(struct s_reader *reader, ATR *atr)
+{
+	uint8_t buf[SCI_MAX_ATR_SIZE];
+	int32_t n = 0, idle = 0, loops = 0;
+
+	while (n < SCI_MAX_ATR_SIZE && loops++ < 24)
+	{
+		struct timeval tv;
+		fd_set rfds;
+		int r;
+		FD_ZERO(&rfds);
+		FD_SET(reader->handle, &rfds);
+		tv.tv_sec = 0;
+		tv.tv_usec = 100000;
+		r = select(reader->handle + 1, &rfds, NULL, NULL, &tv);
+		if (r > 0)
+		{
+			ssize_t got = read(reader->handle, buf + n, (size_t)(sizeof(buf) - n));
+			if (got > 0) { n += (int32_t)got; idle = 0; }
+			else if (got == 0) { break; }
+			else if (errno != EINTR && errno != EAGAIN) { break; }
+		}
+		else if (r == 0)
+		{
+			if (n > 0 && ++idle >= 3) { break; }
+		}
+		else if (errno != EINTR) { break; }
+	}
+	if (n < 2)
+	{
+		rdr_log_dbg(reader, D_ATR, "SCI tty ATR got %d bytes", n);
+		return ERROR;
+	}
+	rdr_log_dbg(reader, D_ATR, "SCI tty ATR (%d bytes): %02X %02X ...", n, buf[0], buf[1]);
+	return ATR_InitFromArray(atr, buf, n);
+}
+
 static int32_t Sci_GetStatus(struct s_reader *reader, int32_t *status)
 {
 	struct sr_data *crdr_data = reader->crdr_data;
@@ -165,6 +284,8 @@ static int32_t Sci_Activate(struct s_reader *reader)
 			rdr_log(reader, "Error: no card is present in readerslot!");
 			return ERROR;
 		}
+		Sci_Sysfs_SetRawTermios(reader);
+		call(Sci_Sysfs_ConfigureIso7816(reader, 0));
 		cs_sleepms(50);
 		return OK;
 	}
@@ -375,14 +496,21 @@ static int32_t Sci_Reset(struct s_reader *reader, ATR *atr)
 	struct sr_data *crdr_data = reader->crdr_data;
 	if (crdr_data && crdr_data->sysfs_mode)
 	{
-		int32_t tries = 0;
-		while (tries++ < 10)
+		int32_t attempt;
+		for (attempt = 0; attempt < 3; attempt++)
 		{
-			char line[128];
-			if (Sci_Sysfs_ReadLine(crdr_data->sysfs_dir, "state", line, sizeof(line)) == OK
-				&& strncmp(line, "ready", 5) == 0
-				&& Sci_Sysfs_ReadATR(reader, atr) == OK)
+			tcflush(reader->handle, TCIFLUSH);
+			if (Sci_Sysfs_ConfigureIso7816(reader, 1) == OK &&
+				Sci_Sysfs_ReadATRFromTTY(reader, atr) == OK)
 				{ return OK; }
+			/* Fallback for drivers that publish ATR only via sysfs. */
+			{
+				char line[128];
+				if (Sci_Sysfs_ReadLine(crdr_data->sysfs_dir, "state", line, sizeof(line)) == OK
+					&& strncmp(line, "ready", 5) == 0
+					&& Sci_Sysfs_ReadATR(reader, atr) == OK)
+					{ return OK; }
+			}
 			cs_sleepms(100);
 		}
 		rdr_log(reader, "ERROR: SCI sysfs ATR not ready");
@@ -646,6 +774,8 @@ static int32_t Sci_Init(struct s_reader *reader)
 		{
 			snprintf(crdr_data->sysfs_dir, sizeof(crdr_data->sysfs_dir), "%s", SCI_SYSFS_CANDIDATE);
 			crdr_data->sysfs_mode = 1;
+			Sci_Sysfs_SetRawTermios(reader);
+			Sci_Sysfs_ConfigureIso7816(reader, 0);
 			rdr_log(reader, "SCI sysfs mode enabled (%s)", crdr_data->sysfs_dir);
 		}
 	}

@@ -12,7 +12,8 @@ on:
     paths:
       - ".github/workflows/build-oscam.yml"
       - "reader-*.c"
-      - "ifd_sci.c"
+      - "csctapi/ifd_sci.c"
+      - "*.h"
   schedule:
     # 每周一 02:00 (北京时间) 自动跑一次，检查上游新提交能否编译通过
     - cron: "0 18 * * 0"

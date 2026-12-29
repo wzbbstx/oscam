@@ -85,12 +85,16 @@ static void  decrypt_cw_ex(uint32_t tag, int32_t a, int32_t b, int32_t c, uint8_
 static int32_t streamguard_read_data(struct s_reader *reader, uint8_t size, uint8_t *cta_res, uint16_t *status)
 {
 	uint8_t read_data_cmd[]={0x00,0xc0,0x00,0x00,0xff}; // issue #39: was static/shared
-	uint16_t cta_lr;
+	uint16_t cta_lr = 0;
 
+	/* card_write() returns 0 on success; write_cmd() expands to "return ERROR" (=0)
+	 * on failure, which would collide with a valid 0-byte length and leave *status
+	 * untouched. Call card_write() directly and use -1 for all failure paths. */
+	*status = 0;
 	read_data_cmd[4] = size;
-	write_cmd(read_data_cmd, NULL);
-	if(cta_lr < 2) { *status = 0; return -1; }
-	*status = (cta_res[cta_lr - 2] << 8) | cta_res[cta_lr - 1];
+	if(card_write(reader, read_data_cmd, NULL, cta_res, &cta_lr)) { return -1; }
+	if(cta_lr < 2) { return -1; }
+	*status = ((uint16_t)cta_res[cta_lr - 2] << 8) | cta_res[cta_lr - 1];
 
 	return(cta_lr - 2);
 }
@@ -114,7 +118,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 	                    0x46, 0x2C, 0x6D, 0x2E, 0x7E, 0x3B, 0x3D, 0x6E, 0x3C, 0x37};
 	uint8_t randkey[16] = {0};
 	uint8_t key1[8], key2[8];
-	uint8_t data[CTA_RES_LEN];
+	uint8_t data[CTA_RES_LEN] = {0};
 	uint8_t boxID[4] = {0xFF, 0xFF, 0xFF, 0xFF};
 	uint8_t md5_key[16] = {0};
 
@@ -155,20 +159,20 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 	rdr_log(reader, "[reader-streamguard] StreamGuard card detected (cas_version: %d.%d)", cas_version/10, cas_version % 10);
 
 	write_cmd(get_ppua_cmd, get_ppua_cmd + 5);
-	if((cta_res[cta_lr - 2] != 0x90) || (cta_res[cta_lr - 1] != 0x00)){
+	if(cta_lr < 2 || (cta_res[cta_lr - 2] != 0x90) || (cta_res[cta_lr - 1] != 0x00)){
 		rdr_log(reader, "error: init get ppua 1 failed.");
 		return ERROR;
 	}
 	get_ppua_cmd[5] = 0x4A;
 	write_cmd(get_ppua_cmd, get_ppua_cmd + 5);
-	if((cta_res[cta_lr - 2] != 0x90) || (cta_res[cta_lr - 1] != 0x00)){
+	if(cta_lr < 2 || (cta_res[cta_lr - 2] != 0x90) || (cta_res[cta_lr - 1] != 0x00)){
 		rdr_log(reader, "error: init get ppua 2 failed.");
 		return ERROR;
 	}
 
 	if(cas_version >= 20){
 		write_cmd(begin_cmd2, begin_cmd2 + 5);
-		if((cta_res[cta_lr - 2] & 0xF0) == 0x60) {
+		if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) == 0x60) {
 			data_len = streamguard_read_data(reader,cta_res[cta_lr - 1], data, &status);
 			if(data_len < 0){
 				rdr_log(reader, "error: init read data failed 1.");
@@ -182,13 +186,13 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 	}
 
 	write_cmd(get_serial_cmd, get_serial_cmd + 5);
-	if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
+	if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60) {
 		rdr_log(reader, "error: init run get serial cmd failed.");
 		return ERROR;
 	}
 
 	data_len = streamguard_read_data(reader, cta_res[cta_lr - 1], data, &status);
-	if(status != 0x9000 || data_len < 0){
+	if(status != 0x9000 || data_len < 7){
 		rdr_log(reader, "error: init read data failed for get serial.");
 		return ERROR;
 	}
@@ -200,7 +204,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 		MD5(seed, sizeof(seed), md5_key);
 
 		write_cmd(begin_cmd2, begin_cmd2 + 5);
-		if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
+		if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60) {
 			rdr_log(reader, "error: init begin cmd2 failed.");
 			return ERROR;
 		}
@@ -212,7 +216,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 		}
 
 		write_cmd(begin_cmd3, begin_cmd3 + 5);
-		if((cta_res[cta_lr - 2] != 0x90) || (cta_res[cta_lr - 1] != 0x00)){
+		if(cta_lr < 2 || (cta_res[cta_lr - 2] != 0x90) || (cta_res[cta_lr - 1] != 0x00)){
 			rdr_log(reader, "error: init begin cmd3 failed.");
 			return ERROR;
 		}
@@ -237,7 +241,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 #endif
 
 		write_cmd(begin_cmd6, begin_cmd6 + 5);
-		if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
+		if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60) {
 			rdr_log(reader, "error: init begin cmd6 failed.");
 			//return ERROR;
 		} else {
@@ -249,7 +253,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 		}
 
 		write_cmd(begin_cmd7, begin_cmd7 + 5);
-		if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
+		if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60) {
 			rdr_log(reader, "error: init begin cmd7 failed.");
 			//return ERROR;
 		} else {
@@ -294,7 +298,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 		if(!reader->boxid)
 			rdr_log(reader, "StreamGuard: no boxid set (optional for unpaired cards; paired cards need boxid from original STB)");
 		write_cmd(pairing_cmd, pairing_cmd + 5);
-		if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
+		if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60) {
 			rdr_log(reader, "error: init pairing failed.%s", reader->boxid ? "" : " Card may be paired: set boxid = <8 hex from original STB> in oscam.server");
 			return ERROR;
 		}
@@ -307,7 +311,7 @@ static int32_t streamguard_card_init(struct s_reader *reader, ATR* newatr)
 		if(reader->boxid){
 			memcpy(confirm_pairing_cmd + 5, boxID, 4);
 			write_cmd(confirm_pairing_cmd, confirm_pairing_cmd + 5);
-			if((cta_res[cta_lr - 2] & 0xF0) != 0x60) {
+			if(cta_lr < 2 || (cta_res[cta_lr - 2] & 0xF0) != 0x60) {
 				rdr_log(reader, "error: init confirm_pairing_cmd failed - check boxid value.");
 				return ERROR;
 			}
@@ -379,7 +383,7 @@ static int32_t streamguard_do_ecm(struct s_reader *reader, const ECM_REQUEST *er
 	}
 	else
 	{
-		if((cta_res[cta_lr - 2] & 0xF0) == 0x60)
+		if(cta_lr >= 2 && (cta_res[cta_lr - 2] & 0xF0) == 0x60)
 		{
 			read_size = cta_res[cta_lr - 1];
 		}
@@ -486,6 +490,7 @@ static int32_t streamguard_get_emm_filter(struct s_reader *rdr, struct s_csystem
 	if (emm_filters == NULL || filter_count == NULL) {
 		return ERROR;
 	}
+	*filter_count = 0;
 	if (*emm_filters == NULL && !cs_malloc(emm_filters, sizeof(struct s_csystem_emm_filter))) {
 		return ERROR;
 	}
@@ -493,6 +498,7 @@ static int32_t streamguard_get_emm_filter(struct s_reader *rdr, struct s_csystem
 
 	if (rdr->hexserial[2] + rdr->hexserial[3] + rdr->hexserial[4] + rdr->hexserial[5] == 0) {
 		rdr_log(rdr, "error: get emm filter failed (card serial is empty)!");
+		NULLFREE(*emm_filters);
 		return ERROR;
 	}
 
@@ -516,7 +522,7 @@ static int32_t streamguard_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 	uint8_t emm_cmd[200] = {0x80, 0x30, 0x00, 0x00, 0x4C};
 	def_resp;
 	int32_t len;
-	uint16_t status;
+	uint16_t status = 0;
 	uint8_t data[CTA_RES_LEN];
 	struct timeb now;
 	cs_ftime(&now);
@@ -524,7 +530,6 @@ static int32_t streamguard_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 	if(gone < 1000) {
 		return ERROR;
 	}
-	reader->emm_last = now; // issue #39: throttle was never armed, EMM flood could wedge card after minutes
 
 	if(SCT_LEN(ep->emm) < 8) {
 		rdr_log(reader, "error: emm data too short (%d < 8)!", SCT_LEN(ep->emm));
@@ -537,6 +542,7 @@ static int32_t streamguard_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 
 	len = SCT_LEN(ep->emm);
 	if(len > (int32_t)sizeof(emm_cmd) - 5) { rdr_log(reader, "error: emm too long (%d)", len); return ERROR; }
+	reader->emm_last = now; // issue #39: throttle was never armed, EMM flood could wedge card after minutes
 	emm_cmd[4] = len;
 	memcpy(emm_cmd + 5, ep->emm, len);
 

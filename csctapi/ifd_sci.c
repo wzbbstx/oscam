@@ -67,6 +67,14 @@ static int32_t Sci_Sysfs_GetCardPresent(struct s_reader *reader, int32_t *status
 	return OK;
 }
 
+static inline int Sci_HexVal(char c)
+{
+	if (c >= '0' && c <= '9') { return c - '0'; }
+	if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+	if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
+	return -1;
+}
+
 static int32_t Sci_Sysfs_ReadATR(struct s_reader *reader, ATR *atr)
 {
 	struct sr_data *crdr_data = reader->crdr_data;
@@ -81,21 +89,20 @@ static int32_t Sci_Sysfs_ReadATR(struct s_reader *reader, ATR *atr)
 	if (p)
 	{
 		p += 4;
-		while (*p && (*p < '0' || *p > '9')) { p++; }
-		while (*p >= '0' && *p <= '9') { p++; }
+		/* Skip the length token up to the next whitespace (may be hex, e.g. len=0C) */
+		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') { p++; }
 	}
 	else { p = line; }
 
 	while (*p && n < SCI_MAX_ATR_SIZE)
 	{
-		char *end = NULL;
-		unsigned long v;
+		int hi, lo;
 		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; }
-		if (!*p || !isxdigit((unsigned char)*p)) { break; }
-		v = strtoul(p, &end, 16);
-		if (end == p) { break; }
-		buf[n++] = (uint8_t)(v & 0xFF);
-		p = end;
+		hi = Sci_HexVal(p[0]);
+		lo = Sci_HexVal(p[1]);
+		if (hi < 0 || lo < 0) { break; }
+		buf[n++] = (uint8_t)((hi << 4) | lo);
+		p += 2;
 	}
 	if (n < 2)
 	{
@@ -623,7 +630,11 @@ static int32_t Sci_Init(struct s_reader *reader)
 	}
 
 	if(!reader->crdr_data && !cs_malloc(&reader->crdr_data, sizeof(struct sr_data)))
-		{ return ERROR; }
+	{
+		close(reader->handle);
+		reader->handle = -1;
+		return ERROR;
+	}
 	struct sr_data *crdr_data = reader->crdr_data;
 	crdr_data->old_reset = 1;
 	crdr_data->sysfs_mode = 0;
